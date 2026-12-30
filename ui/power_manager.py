@@ -87,7 +87,7 @@ def icon(name,size=20):
 
 def group(title,description=None):
     g=Adw.PreferencesGroup(title=title)
-    if description:g.set_description(description)
+    if description:g.set_description(GLib.markup_escape_text(description))
     return g
 
 def action(title,sub=None,value=None):
