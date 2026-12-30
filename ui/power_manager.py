@@ -20,10 +20,23 @@ def label(text='', cls=None, wrap=False):
     if cls: l.add_css_class(cls)
     return l
 
+def info_button(explanation):
+    """Hover tooltip plus a tap-friendly native popover for touchscreens."""
+    b=Gtk.MenuButton(icon_name='dialog-information-symbolic',has_frame=False)
+    b.set_valign(Gtk.Align.CENTER);b.set_tooltip_text(explanation)
+    pop=Gtk.Popover()
+    text=label(explanation,wrap=True);text.set_max_width_chars(42)
+    for m in ('top','bottom','start','end'):getattr(text,'set_margin_'+m)(12)
+    pop.set_child(text);b.set_popover(pop)
+    return b
+
+def heading_info(title,explanation,cls='title-3'):
+    row=Gtk.Box(spacing=6);title_label=label(title,cls);title_label.set_hexpand(True)
+    row.append(title_label);row.append(info_button(explanation));return row
+
 def section(title, subtitle=None):
     box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
-    box.append(label(title,'title-2'))
-    if subtitle: box.append(label(subtitle,'dim-label',True))
+    box.append(heading_info(title,subtitle,'title-2') if subtitle else label(title,'title-2'))
     return box
 
 def fmt(v,suffix='',precision=1):
@@ -93,7 +106,7 @@ def icon(name,size=20):
 
 def group(title,description=None):
     g=Adw.PreferencesGroup(title=title)
-    if description:g.set_description(GLib.markup_escape_text(description))
+    if description:g.set_header_suffix(info_button(description))
     return g
 
 def action(title,sub=None,value=None):
@@ -165,7 +178,7 @@ class Window(Adw.ApplicationWindow):
             c=card(8);top=Gtk.Box(spacing=9);top.append(icon(ic));top.append(label(text,'dim-label',True));c.append(top)
             value=label('—','metric-value');c.append(value);grid.attach(c,i,0,1,1);self.cards[key]=value;self.metric_cards[key]=c
         overview.append(grid)
-        history_head=Gtk.Box(spacing=12);name=label('History','title-3');name.set_hexpand(True);history_head.append(name)
+        history_head=Gtk.Box(spacing=12);name=label('History','title-3');name.set_hexpand(True);history_head.append(name);history_head.append(info_button('Green shading means the charger was connected at both sampled endpoints. Gaps indicate missing data.'))
         self.range_sel=Gtk.DropDown.new_from_strings(['1 hour','6 hours','24 hours']);self.range_sel.set_selected(2);self.range_sel.connect('notify::selected',lambda w,_:self.range_changed(w.get_selected()));history_head.append(self.range_sel);overview.append(history_head)
         plots=Gtk.Box(spacing=14,homogeneous=True)
         hist=card(8);hist.append(label('Battery level','heading'));self.chart=Plot('pct',(0,100),'%',(.20,.75,.49),compact=True);hist.append(self.chart);plots.append(hist)
@@ -174,8 +187,8 @@ class Window(Adw.ApplicationWindow):
         narrow=Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 900sp'))
         narrow.add_setter(plots,'orientation',Gtk.Orientation.VERTICAL);self.add_breakpoint(narrow)
         self.history_note=label('Collecting samples…','dim-label',True);overview.append(self.history_note)
-        trends=card();self.power_history_card=trends;trends.append(label('Net battery power history','title-3'));self.power_chart=Plot('w',(-15,15),'W',(.29,.58,.90));trends.append(self.power_chart)
-        trends.append(label('Positive = charge into battery; negative = battery drain, not adapter output.','caption',True));overview.append(trends)
+        trends=card();self.power_history_card=trends;trends.append(heading_info('Net battery power history','Positive means charge into the battery; negative means battery drain. It is not adapter input power.'));self.power_chart=Plot('w',(-15,15),'W',(.29,.58,.90));trends.append(self.power_chart)
+        overview.append(trends)
         health=group('Battery information','Actual driver-reported data. Not reported means unavailable, not zero.')
         self.health_group=health;self.health_fields={};self.health_rows={}
         for key,title in [('health_pct','Battery health'),('cycle_count','Cycle count'),('health_state','Health status')]:
@@ -190,7 +203,7 @@ class Window(Adw.ApplicationWindow):
         # Activity page
         act_header=Gtk.Box(spacing=12);act_title=label('Battery activity','title-2');act_title.set_hexpand(True);act_header.append(act_title)
         self.act_range=Gtk.DropDown.new_from_strings(['1 hour','6 hours','24 hours']);self.act_range.set_selected(2);self.act_range.connect('notify::selected',lambda w,_:self.range_changed(w.get_selected()));act_header.append(self.act_range);details.append(act_header)
-        energy=card();energy.append(label('Energy flow','title-3'))
+        energy=card();energy.append(heading_info('Energy flow','Estimated net battery energy in valid sampled intervals only. Energy used is not total charger or system consumption.'))
         flow=Gtk.Grid(column_spacing=18,column_homogeneous=True)
         for i,(title,key,style) in enumerate([('Energy added','in','success'),('Energy used','out','dim-label')]):
             box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.append(label(title,'dim-label'))
@@ -230,11 +243,15 @@ class Window(Adw.ApplicationWindow):
         nav.select_row(nav.get_row_at_index(0));self.select_page(nav,nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
         if smoke:
             self.nav.select_row(self.nav_rows['apps'])
+            self.smoke_deadline=time.monotonic()+6
             GLib.timeout_add_seconds(2,self.finish_smoke,app)
     def finish_smoke(self,app):
         active=[key for key,row in self.nav_rows.items() if row.has_css_class('active-tab')]
         if self.stack.get_visible_child_name()!='apps' or active!=['apps'] or self.apps_list.get_row_at_index(1) is None:
+            if self.apps_busy and time.monotonic()<self.smoke_deadline:return True
             print('Apps view smoke assertion failed',file=sys.stderr);app.quit();return False
+        if not isinstance(self.sleep.get_header_suffix(),Gtk.MenuButton) or self.sleep.get_header_suffix().get_popover() is None:
+            print('Touch info popover assertion failed',file=sys.stderr);app.quit();return False
         # Test what is actually painted, not just the selection flag. Simulate
         # the non-selected row retaining pointer hover after a touch.
         inactive=self.nav_rows['activity'];active_row=self.nav_rows['apps']
@@ -256,7 +273,7 @@ class Window(Adw.ApplicationWindow):
         except (TypeError,AttributeError,GLib.Error,IndexError) as exc:
             print('Sidebar pixel smoke unavailable: '+str(exc),file=sys.stderr);app.quit();return False
         inactive.unset_state_flags(Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.FOCUSED)
-        print('Apps view smoke: two rows rendered; exactly one matching active tab')
+        print('Apps view smoke: two rows rendered; exactly one matching active tab; touch info popover present')
         app.quit();return False
     def select_page(self,_,row):
         if not row:return
@@ -269,8 +286,7 @@ class Window(Adw.ApplicationWindow):
         elif self.timer_id is not None:self.refresh(force=True)
         self.split.set_show_content(True)
     def build_apps_page(self,page):
-        page.append(label('App usage','title-2'))
-        page.append(label('Daily CPU activity by recorded desktop app','dim-label',True))
+        page.append(heading_info('App usage','CPU share is measured CPU time divided by total tracked app CPU time, not battery percentage. Duration is CPU time, not screen time. GPU, display energy and untracked apps are excluded. On battery uses only intervals with unplugged endpoints.','title-2'))
         self.day_strip=Gtk.Box(spacing=4,homogeneous=True);self.day_strip.add_css_class('linked')
         self.day_buttons=[]
         page.append(self.day_strip)
@@ -283,7 +299,7 @@ class Window(Adw.ApplicationWindow):
         columns=Gtk.Box(spacing=8);left=label('Application','caption');left.set_hexpand(True);columns.append(left);columns.append(label('CPU share','caption'));page.append(columns)
         self.apps_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.apps_list.add_css_class('boxed-list');page.append(self.apps_list)
-        page.append(label('CPU share is the percentage of measured CPU time across tracked apps, not battery percentage. Duration is CPU time, not screen time. Untracked activity, GPU and display energy are excluded.','dim-label',True))
+
     def rebuild_days(self):
         today=datetime.date.today();self.day_strip_date=today
         for btn in self.day_buttons:self.day_strip.remove(btn)
@@ -344,7 +360,8 @@ class Window(Adw.ApplicationWindow):
             if sec<3600:return f'{sec/60:.1f} min'
             return f'{sec/3600:.1f} h'
         rows=result['apps']
-        self.apps_coverage.set_text(f"{len(rows)} apps · {duration(result['coverage'])} sampled · {duration(result['total_cpu'])} total CPU time" if result['coverage'] else 'No comparable samples for this day and filter yet.')
+        self.apps_coverage.set_text(f"{len(rows)} apps · {duration(result['total_cpu'])} CPU time" if result['coverage'] else 'No comparable samples yet.')
+        self.apps_coverage.set_tooltip_text(f"{duration(result['coverage'])} of sampled intervals. CPU time can exceed wall time on multiple cores.")
         for app in rows[:64]:
             title,gicon=self.display_app(app['name'])
             r=Adw.ActionRow(title=GLib.markup_escape_text(title),subtitle=f"{duration(app['cpu_seconds'])} CPU time")
@@ -449,9 +466,13 @@ class Window(Adw.ApplicationWindow):
         if b.get('online')==1 and obs:
             rated=obs.get('request_a')
             request=f" · Last request {rated:.1f} A (adapter side)" if rated is not None else ''
-            self.protocol.set_text("Charging protocol: "+obs['name']+" (driver last seen "+datetime.datetime.fromtimestamp(obs['ts']).strftime('%H:%M')+")"+request+" · USB reported: "+reported)
-        elif b.get('online')!=0:self.protocol.set_text(('USB reported: '+reported+' · Fast-charge mode not verified') if b.get('capabilities',{}).get('erhai',True) else 'Power source: '+reported)
-        else:self.protocol.set_text('No adapter connected')
+            self.protocol.set_text(obs['name']+" · last observed")
+            self.protocol.set_tooltip_text("Driver last seen "+datetime.datetime.fromtimestamp(obs['ts']).strftime('%H:%M')+request+" · USB reported: "+reported)
+        elif b.get('online')!=0:
+            self.protocol.set_text(reported)
+            self.protocol.set_tooltip_text('Driver-reported USB type; fast-charge mode not verified.')
+        else:self.protocol.set_text('');self.protocol.set_tooltip_text(None)
+        self.protocol.set_visible(b.get('online')!=0 and b.get('capabilities',{}).get('protocol',True))
         self.sidebar_values['overview'].set_text(fmt(pct,'%',0)+('  •  '+fmt(b.get('temp_c'),'°C') if b.get('temp_c') is not None else ''))
         self.sidebar_values['activity'].set_text(f"{sum(n for _,n in d['wakes']):.0f} wakeups")
         self.sidebar_values['protection'].set_text('Limit '+fmt(s.get('wanted_cap'),'%',0))
@@ -465,9 +486,9 @@ class Window(Adw.ApplicationWindow):
             self.danger_label.set_text('DANGER — '+why+'. Disconnect the charger if charging protection is not confirmed.')
         if history_changed:
             for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(d)
-        self.history_note.set_text(f"{len(d['rows'])} recorded samples  ·  Green shading: adapter connected  ·  Gaps: missing data")
+        self.history_note.set_text(f"{len(d['rows'])} samples")
         self.energy_in.set_text(f"{d['charge_wh']:.2f} Wh" if d['covered_hours']>0 else '—');self.energy_out.set_text(f"{d['discharge_wh']:.2f} Wh" if d['covered_hours']>0 else '—')
-        self.coverage.set_text(f"Net battery energy estimate · {d['covered_hours']:.2f} hours of valid data")
+        self.coverage.set_text(f"{d['covered_hours']:.2f} h sampled · estimated")
         self.suspend_ok.set_text(fmt(d.get('suspend_ok'),'',0));self.suspend_fail.set_text(fmt(d.get('suspend_fail'),'',0))
         if history_changed:
             for r in self.wake_rows:self.wakes.remove(r)
