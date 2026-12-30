@@ -37,8 +37,16 @@ class TemperatureAlarmTests(unittest.TestCase):
     def test_suppress_existing_guard_and_test_message(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);calls=[];row={'boot':'same','battery':{'temp_c':42}}
-            evaluate(row,p,p/'config.json',lambda *args:calls.append(args),lambda *_:True)
+            evaluate(row,p,p/'config.json',lambda *args:calls.append(args),lambda *_:True,prompt=lambda *_:True)
             self.assertFalse(calls);self.assertIn('TEST',message('high',42,42,True)[0]);self.assertIn('no hardware changes',message('low',5,5,True)[1])
+    def test_critical_notification_fallback(self):
+        from temperature_alarm import alert_user
+        with patch('temperature_alarm.show_prompt',side_effect=RuntimeError('compositor refused')) as popup, patch('temperature_alarm.notify',return_value=True) as notify:
+            self.assertTrue(alert_user('high',42,42));popup.assert_called_once();notify.assert_called_once()
+        with patch('temperature_alarm.show_prompt',return_value=True),patch('temperature_alarm.notify',side_effect=RuntimeError('no notifications')):
+            self.assertTrue(alert_user('low',5,5))
+        with patch('temperature_alarm.show_prompt',side_effect=RuntimeError('popup')),patch('temperature_alarm.notify',side_effect=RuntimeError('banner')):
+            with self.assertRaisesRegex(RuntimeError,'popup; banner'):alert_user('high',42,42)
     def test_no_duplicate_when_disabled(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);c=p/'config.json';calls=[];row={'boot':'same','battery':{'temp_c':44}}

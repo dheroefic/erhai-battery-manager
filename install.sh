@@ -9,7 +9,7 @@ fi
 dest="$HOME/.local/lib/erhai-telemetry"
 units="$HOME/.config/systemd/user"
 backup="$HOME/.local/state/erhai-telemetry/installer-backup-$(date +%Y%m%d-%H%M%S)-$$"
-paths=("$dest/telemetry.py" "$dest/battery_source.py" "$dest/temperature_alarm.py" "$units/erhai-telemetry.service" "$units/erhai-telemetry.timer")
+paths=("$dest/telemetry.py" "$dest/battery_source.py" "$dest/temperature_alarm.py" "$dest/temperature_prompt.py" "$units/erhai-telemetry.service" "$units/erhai-telemetry.timer")
 existed=(); created=()
 was_active=0; systemctl --user is-active --quiet erhai-telemetry.timer && was_active=1 || true
 rollback() {
@@ -32,7 +32,7 @@ for p in "${paths[@]}"; do
   if [[ -f "$p" ]]; then cp -p "$p" "$backup/${p##*/}"; existed+=("$p"); else created+=("$p"); fi
 done
 install -m 700 telemetry.py "$dest/"
-install -m 644 battery_source.py temperature_alarm.py "$dest/"
+install -m 644 battery_source.py temperature_alarm.py temperature_prompt.py "$dest/"
 install -m 644 systemd/erhai-telemetry.service systemd/erhai-telemetry.timer "$units/"
 systemctl --user daemon-reload
 systemctl --user enable --now erhai-telemetry.timer

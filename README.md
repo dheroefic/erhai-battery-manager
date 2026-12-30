@@ -10,7 +10,7 @@ A lightweight native GNOME/Libadwaita battery monitor. It works with standard Li
 - Battery health and cycle count only when reported; known full/design capacity can provide a labeled estimate.
 - Observed USB protocol and, on Erhai, explicit driver-journal PPS/SuperVOOC events. These are not measured adapter wattage.
 - Adaptive native sidebar, system light/dark theme and configurable live refresh.
-- Configurable low/high battery temperature notifications (default 5°C/42°C), test notifications, and hysteresis. The existing awake-only telemetry timer checks them; notifications are generated only on threshold crossings; no additional daemon or thermal-control writes.
+- Configurable low/high battery temperature notifications (default 5°C/42°C), test notifications, and hysteresis. The existing awake-only telemetry timer checks them; an acknowledgement window is launched only on a threshold crossing or explicit test, with critical desktop notification fallback. GNOME controls window placement. No additional continuous daemon or thermal-control writes.
 - Optional Erhai state telemetry for bypass, caps, cooling and thermal votes. Charge limits are editable only when the running kernel exposes supported controls, and administrator authorization is requested when needed. Fast charging and bypass remain read-only until a coordinated kernel policy is validated.
 
 A generic system with multiple batteries displays one deterministic primary battery (BAT0 preferred), not an invented total. Generic unsigned current/power uses the reported charging/discharging status; unknown direction remains unknown.
@@ -22,12 +22,12 @@ Download the appropriate `.deb` and `SHA256SUMS` from the [GitHub Releases](http
 ```sh
 # Run in the directory containing the downloaded files.
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./erhai-battery-manager_0.6.2_arm64.deb
+sudo apt install ./erhai-battery-manager_0.6.3_arm64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now erhai-telemetry.timer
 ```
 
-For AMD64, substitute `erhai-battery-manager_0.6.2_amd64.deb`. Upgrades preserve the user-local database; do not uninstall or delete history before upgrading. To build locally, run `./build-deb.sh 0.6.2 arm64` (or `amd64`; omit architecture for a portable `all` package).
+For AMD64, substitute `erhai-battery-manager_0.6.3_amd64.deb`. Upgrades preserve the user-local database; do not uninstall or delete history before upgrading. To build locally, run `./build-deb.sh 0.6.3 arm64` (or `amd64`; omit architecture for a portable `all` package).
 
 If upgrading the old user-local install, use `./switch-to-deb.sh` instead of separately enabling the timer. It preserves the existing SQLite database and backs up the old launcher/unit overrides. No package maintainer script modifies charging, installs a kernel, or enables an extra service.
 

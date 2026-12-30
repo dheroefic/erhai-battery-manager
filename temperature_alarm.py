@@ -73,6 +73,36 @@ def notify(kind,temp,threshold,test=False):
     return True
 
 
+def show_prompt(kind,temp,threshold,test=False):
+    """Launch only on threshold crossing / explicit test, in a collected user unit.
+
+    A separate unit is needed because the sampling oneshot exits immediately.
+    It disappears when OK is pressed; GNOME decides window activation/stacking.
+    """
+    executable=shutil.which('systemd-run')
+    script=Path(__file__).resolve().with_name('temperature_prompt.py')
+    if not executable or not script.is_file():raise RuntimeError('Temperature popup unavailable.')
+    unit='erhai-temperature-alarm-'+('test' if test else kind)
+    args=[executable,'--user','--collect','--quiet','--unit='+unit,'/usr/bin/python3',str(script),kind,str(temp),str(threshold)]
+    if test:args.append('--test')
+    result=subprocess.run(args,capture_output=True,text=True,timeout=4)
+    if result.returncode:
+        # Do not open another dialog while this warning waits for acknowledgement.
+        if subprocess.run(['/usr/bin/systemctl','--user','is-active','--quiet',unit+'.service'],timeout=1,check=False).returncode==0:return True
+        raise RuntimeError(result.stderr.strip() or 'Temperature popup could not be started.')
+    return True
+
+
+def alert_user(kind,temp,threshold,test=False):
+    errors=[];sent=False
+    try:show_prompt(kind,temp,threshold,test);sent=True
+    except (OSError,RuntimeError,subprocess.SubprocessError) as exc:errors.append(str(exc))
+    try:notify(kind,temp,threshold,test);sent=True
+    except (OSError,RuntimeError,subprocess.SubprocessError) as exc:errors.append(str(exc))
+    if not sent:raise RuntimeError('; '.join(errors))
+    return True
+
+
 def existing_guard_notifies(row,kind):
     guard=row.get('guard') or {}
     if guard.get('status')!='reported' or not str(guard.get('event','')).startswith('hot-' if kind=='high' else 'cold-'):return False
@@ -80,7 +110,7 @@ def existing_guard_notifies(row,kind):
     except (OSError,subprocess.SubprocessError):return False
 
 
-def evaluate(row,data_dir,config_path=CONFIG,send=notify,guard_notifies=existing_guard_notifies):
+def evaluate(row,data_dir,config_path=CONFIG,send=alert_user,guard_notifies=existing_guard_notifies,prompt=show_prompt):
     """Called only on a real existing telemetry sample, never wakes the machine."""
     config=load(config_path);temp=row.get('battery',{}).get('temp_c')
     path=data_dir/STATE
@@ -103,7 +133,8 @@ def evaluate(row,data_dir,config_path=CONFIG,send=notify,guard_notifies=existing
             if prior.get('identity')==identity and prior.get('failed_kind')==kind and type(retry) in (int,float) and 0<=now-retry<300:
                 return
             try:
-                if not guard_notifies(row,kind):send(kind,temp,config[kind])
+                if guard_notifies(row,kind):prompt(kind,temp,config[kind])
+                else:send(kind,temp,config[kind])
             except (OSError,RuntimeError,subprocess.SubprocessError):
                 # Do not fork notify-send each minute when the desktop session is unavailable.
                 atomic_json(path,{'identity':identity,'state':'normal','failed_kind':kind,'failed_at':now})

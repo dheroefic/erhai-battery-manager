@@ -3,7 +3,7 @@
 set -eu
 umask 022
 cd "$(dirname "$0")"
-version="${1:-0.6.2}"
+version="${1:-0.6.3}"
 architecture="${2:-all}"
 if [ "$#" -gt 2 ]; then echo "Usage: $0 [version] [all|arm64|amd64]" >&2; exit 2; fi
 case "$architecture" in all|arm64|amd64) ;; *) echo "Unsupported package architecture: $architecture" >&2; exit 2;; esac
@@ -21,8 +21,8 @@ install -m 0755 ui/power_manager.py "$app/ui/"
 install -m 0644 ui/model.py "$app/ui/"
 install -m 0755 telemetry.py charge_control.py "$app/"
 install -m 0644 charge_control.py "$app/ui/"
-install -m 0644 battery_source.py temperature_alarm.py "$app/"
-install -m 0644 battery_source.py temperature_alarm.py "$app/ui/"
+install -m 0644 battery_source.py temperature_alarm.py temperature_prompt.py "$app/"
+install -m 0644 battery_source.py temperature_alarm.py temperature_prompt.py "$app/ui/"
 install -m 0644 ui/assets/io.erhai.PowerManager.svg "$stage/usr/share/icons/hicolor/scalable/apps/io.erhai.PowerManager.svg"
 install -m 0644 systemd/erhai-telemetry.timer "$stage/usr/lib/systemd/user/"
 sed 's|^ExecStart=.*|ExecStart=/usr/lib/erhai-battery-manager/telemetry.py sample|' systemd/erhai-telemetry.service > "$stage/usr/lib/systemd/user/erhai-telemetry.service"

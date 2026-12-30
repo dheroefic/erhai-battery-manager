@@ -15,7 +15,7 @@ except (ImportError,ValueError):
     DesktopAppInfo=Gio.DesktopAppInfo
 from model import live, history, mock, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, preferred_runtime
 from charge_control import apply_local, UPSTREAM_DEFAULTS
-from temperature_alarm import load as load_alarm, save as save_alarm, notify as notify_alarm, message as alarm_message
+from temperature_alarm import load as load_alarm, save as save_alarm, alert_user as notify_alarm, message as alarm_message
 
 def upower_display_properties():
     """One bounded read on the existing refresh worker; no subprocess/timer."""
@@ -201,8 +201,8 @@ class Window(Adw.ApplicationWindow):
         grid=Gtk.Grid(column_spacing=14,row_spacing=14,column_homogeneous=True)
         for i,(key,text,ic) in enumerate([('temp','Battery temperature','weather-clear-symbolic'),('w','Net battery power','power-profile-balanced-symbolic')]):
             c=card(8);c.set_hexpand(True);top=Gtk.Box(spacing=9);top.append(icon(ic))
-            title=label(text,'dim-label',True);title.set_hexpand(True);title.set_valign(Gtk.Align.CENTER)
-            title.set_margin_top(2);title.set_margin_bottom(2);self.metric_titles[key]=title;top.append(title);c.append(top)
+            title=label(text,'dim-label',True);title.add_css_class('metric-heading');title.set_hexpand(True);title.set_valign(Gtk.Align.CENTER)
+            title.set_size_request(-1,32);self.metric_titles[key]=title;top.append(title);c.append(top)
             value=label('—','metric-value');c.append(value);grid.attach(c,i,0,1,1);self.cards[key]=value;self.metric_cards[key]=c
         overview.append(grid)
         history_head=Gtk.Box(spacing=12);name=label('History','title-3');name.set_hexpand(True);history_head.append(name);history_head.append(info_button('Green shading means the charger was connected at both sampled endpoints. Gaps indicate missing data.'))
@@ -504,15 +504,6 @@ class Window(Adw.ApplicationWindow):
         if self.smoke or self.alarm_test_busy:return
         self.alarm_test_busy=True
         threshold=(self.alarm_low if kind=='low' else self.alarm_high).get_value_as_int()
-        # Notification servers can accept but suppress a banner (focused app,
-        # lock screen or fullscreen). Explicit previews must always be visible.
-        title,body=alarm_message(kind,threshold,threshold,True)
-        if hasattr(Adw,'AlertDialog'):
-            dialog=Adw.AlertDialog(heading=title,body=body)
-            dialog.add_response('close','Dismiss');dialog.set_default_response('close');dialog.set_close_response('close');dialog.present(self)
-        else:
-            dialog=Adw.MessageDialog(transient_for=self,modal=True,heading=title,body=body)
-            dialog.add_response('close','Dismiss');dialog.set_default_response('close');dialog.set_close_response('close');dialog.present()
         def worker():
             try:notify_alarm(kind,threshold,threshold,True);msg='Test sent.'
             except Exception as e:msg=str(e)
@@ -753,6 +744,7 @@ class App(Adw.Application):
                 
                 .hero-value { font-size: 44px; font-weight: 800; }
                 .metric-value { font-size: 28px; font-weight: 700; }
+                .metric-heading { padding: 5px 0 6px 0; }
                 .status-pill { padding: 7px 12px; border-radius: 20px; background: alpha(@success_color,0.14); color: @success_color; font-weight: 600; }
                 .battery-progress trough, .battery-progress progress { min-height: 9px; border-radius: 8px; }
                 .battery-progress progress { background: #33b982; }

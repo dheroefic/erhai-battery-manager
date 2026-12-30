@@ -14,7 +14,7 @@ done
 install -d -m 755 "$dest" "$(dirname "$desktop")" "$(dirname "$icon")"
 install -m 755 ui/power_manager.py "$dest/"
 install -m 644 ui/model.py "$dest/"
-install -m 644 battery_source.py charge_control.py temperature_alarm.py "$dest/"
+install -m 644 battery_source.py charge_control.py temperature_alarm.py temperature_prompt.py "$dest/"
 install -m 644 ui/assets/io.erhai.PowerManager.svg "$icon"
 cat > "$desktop" <<DESKTOP
 [Desktop Entry]
