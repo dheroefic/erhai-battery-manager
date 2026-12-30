@@ -1,13 +1,19 @@
 #!/usr/bin/python3
-import argparse, datetime, sys, threading, io, time, json, os
+import argparse, datetime, sys, threading, io, time, json, os, re
 # Lightweight static dashboard; honor an explicit renderer override.
 os.environ.setdefault('GSK_RENDERER','cairo')
 import cairo
 from pathlib import Path
 import gi
 gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')
-from gi.repository import Gtk, Adw, GLib, Gdk
-from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display
+from gi.repository import Gtk, Adw, GLib, Gdk, Gio
+try:
+    gi.require_version('GioUnix','2.0')
+    from gi.repository import GioUnix
+    DesktopAppInfo=GioUnix.DesktopAppInfo
+except (ImportError,ValueError):
+    DesktopAppInfo=Gio.DesktopAppInfo
+from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage
 
 def label(text='', cls=None, wrap=False):
     l=Gtk.Label(label=text,xalign=0,wrap=wrap)
@@ -103,6 +109,7 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app,title='Erhai Battery Manager',default_width=1040,default_height=760)
         self.smoke=smoke;self.busy=False;self.closed=False;self.hours=24;self.initial=True
         self.history_cache=None;self.history_updated=0;self.history_hours=None
+        self.apps_busy=False;self.apps_key=None;self.apps_updated=0;self.app_day=datetime.date.today();self.apps_icons={};self.apps_pending=False
         self.pref_path=Path.home()/'.config/erhai-power-manager/ui.json'
         try: self.refresh_interval=int(json.loads(self.pref_path.read_text()).get('refresh_seconds',5))
         except (OSError,ValueError,TypeError):self.refresh_interval=5
@@ -115,13 +122,14 @@ class Window(Adw.ApplicationWindow):
         sidebar.add_top_bar(sideheader)
         sidebox=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10)
         sidebox.set_margin_top(10);sidebox.set_margin_bottom(12);sidebox.set_margin_start(10);sidebox.set_margin_end(10)
-        nav=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE);nav.add_css_class('navigation-sidebar')
+        nav=Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE);nav.add_css_class('navigation-sidebar');nav.add_css_class('erhai-nav')
         self.nav=nav;self.sidebar_values={};self.nav_rows={}
         for key,title,ic,description in [
             ('overview','Battery','battery-symbolic','Live status'),
             ('activity','Activity','utilities-system-monitor-symbolic','Wakeups and events'),
+            ('apps','Apps','view-app-grid-symbolic','Daily app usage'),
             ('protection','Protection','security-high-symbolic','Charging limits')]:
-            row=Gtk.ListBoxRow();row.key=key
+            row=Gtk.ListBoxRow();row.key=key;row.add_css_class('erhai-nav-row')
             shell=Gtk.Box(spacing=12);shell.set_margin_top(10);shell.set_margin_bottom(10);shell.set_margin_start(8);shell.set_margin_end(8)
             shell.append(icon(ic,26))
             col=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3);col.append(label(title,'heading'))
@@ -140,7 +148,8 @@ class Window(Adw.ApplicationWindow):
         bp=Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 650sp'))
         bp.add_setter(self.split,'collapsed',True);self.add_breakpoint(bp)
         nav.connect('row-selected',self.select_page)
-        overview=self.page('overview','Battery');details=self.page('activity','Activity');protection=self.page('protection','Protection')
+        overview=self.page('overview','Battery');details=self.page('activity','Activity');apps_page=self.page('apps','Apps');protection=self.page('protection','Protection')
+        self.build_apps_page(apps_page)
         # Hero: primary metric first, status and temperature visible without scrolling.
         hero=card(10);hero.add_css_class('hero-card')
         h=Gtk.Box(spacing=14);h.append(icon('battery-good-symbolic',38))
@@ -187,8 +196,6 @@ class Window(Adw.ApplicationWindow):
             box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.append(label(title,'dim-label'))
             l=label('—','metric-value');box.append(l);setattr(self,'energy_'+key,l);flow.attach(box,i,0,1,1)
         energy.append(flow);self.coverage=label('Valid sampled intervals only.','dim-label',True);energy.append(self.coverage);details.append(energy)
-        self.app_impact_group=group('App energy impact (CPU proxy)','CPU time in tracked desktop cgroups; not measured energy. Low < 1 s/min, Medium 1–6 s/min, High ≥ 6 s/min of one CPU core. GPU, app wakeups and apps without counters are not attributed.')
-        self.app_impact_rows=[];details.append(self.app_impact_group)
         suspend=group('Suspend','Changes in the kernel counters during this period.');self.suspend_group=suspend
         r,self.suspend_ok=action('Successful suspend cycles',value='—');suspend.add(r)
         r,self.suspend_fail=action('Failed suspend attempts',value='—');suspend.add(r);details.append(suspend)
@@ -220,13 +227,114 @@ class Window(Adw.ApplicationWindow):
         self.config=label('Apply unavailable until unified kernel policy is validated.','dim-label',True);protection.append(self.config)
         self.connect('close-request',self.on_close)
         Adw.StyleManager.get_default().connect('notify::dark',self.theme_changed)
-        nav.select_row(nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
-        if smoke: GLib.timeout_add_seconds(2,lambda: (app.quit(),False)[1])
+        nav.select_row(nav.get_row_at_index(0));self.select_page(nav,nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
+        if smoke:
+            self.nav.select_row(self.nav_rows['apps'])
+            GLib.timeout_add_seconds(2,self.finish_smoke,app)
+    def finish_smoke(self,app):
+        active=[key for key,row in self.nav_rows.items() if row.has_css_class('active-tab')]
+        if self.stack.get_visible_child_name()!='apps' or active!=['apps'] or self.apps_list.get_row_at_index(1) is None:
+            print('Apps view smoke assertion failed',file=sys.stderr);app.quit();return False
+        print('Apps view smoke: two rows rendered; exactly one matching active tab')
+        app.quit();return False
     def select_page(self,_,row):
         if not row:return
         self.stack.set_visible_child_name(row.key)
-        self.title.set_title({'overview':'Battery','activity':'Activity','protection':'Protection'}[row.key])
+        for key,nav_row in self.nav_rows.items():
+            if key==row.key:nav_row.add_css_class('active-tab')
+            else:nav_row.remove_css_class('active-tab')
+        self.title.set_title({'overview':'Battery','activity':'Activity','apps':'Apps','protection':'Protection'}[row.key])
+        if row.key=='apps':self.refresh_apps(force=True)
+        elif self.timer_id is not None:self.refresh(force=True)
         self.split.set_show_content(True)
+    def build_apps_page(self,page):
+        page.append(label('App usage','title-2'))
+        page.append(label('Daily CPU activity by recorded desktop app','dim-label',True))
+        self.day_strip=Gtk.Box(spacing=4,homogeneous=True);self.day_strip.add_css_class('linked')
+        self.day_buttons=[]
+        page.append(self.day_strip)
+        self.rebuild_days()
+        self.apps_mode=Gtk.DropDown.new_from_strings(['All activity','On battery'])
+        self.apps_mode.connect('notify::selected',lambda *_:self.refresh_apps(force=True))
+        toolbar=Gtk.Box(spacing=12);self.apps_date=label('Today','heading');self.apps_date.set_hexpand(True)
+        toolbar.append(self.apps_date);toolbar.append(self.apps_mode);page.append(toolbar)
+        self.apps_coverage=label('Waiting for recorded app activity…','dim-label',True);page.append(self.apps_coverage)
+        columns=Gtk.Box(spacing=8);left=label('Application','caption');left.set_hexpand(True);columns.append(left);columns.append(label('CPU share','caption'));page.append(columns)
+        self.apps_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.apps_list.add_css_class('boxed-list');page.append(self.apps_list)
+        page.append(label('CPU share is the percentage of measured CPU time across tracked apps, not battery percentage. Duration is CPU time, not screen time. Untracked activity, GPU and display energy are excluded.','dim-label',True))
+    def rebuild_days(self):
+        today=datetime.date.today();self.day_strip_date=today
+        for btn in self.day_buttons:self.day_strip.remove(btn)
+        self.day_buttons=[]
+        for offset in range(6,-1,-1):
+            day=today-datetime.timedelta(days=offset)
+            btn=Gtk.ToggleButton(label=day.strftime('%d'));btn.set_tooltip_text(day.strftime('%A, %d %B %Y'))
+            if self.day_buttons:btn.set_group(self.day_buttons[0])
+            btn.set_active(day==self.app_day)
+            btn.connect('toggled',self.day_selected,day)
+            self.day_strip.append(btn);self.day_buttons.append(btn)
+    def day_selected(self,btn,day):
+        if btn.get_active():
+            self.app_day=day
+            if hasattr(self,'apps_mode'):self.refresh_apps(force=True)
+    def display_app(self,raw):
+        if raw in self.apps_icons:return self.apps_icons[raw]
+        name=re.sub(r'\\x([0-9a-fA-F]{2})',lambda m:chr(int(m[1],16)),raw)
+        try:info=DesktopAppInfo.new(name+'.desktop')
+        except (TypeError,GLib.Error):info=None
+        if info:
+            result=(info.get_display_name() or name,info.get_icon())
+        else:
+            result=(name,Gio.ThemedIcon.new('application-x-executable-symbolic'))
+        if len(self.apps_icons)<128:self.apps_icons[raw]=result
+        return result
+    def refresh_apps(self,force=False):
+        if self.closed or self.stack.get_visible_child_name()!='apps':return
+        today=datetime.date.today()
+        if today!=self.day_strip_date:
+            if self.app_day==self.day_strip_date:self.app_day=today
+            self.rebuild_days()
+        key=(self.app_day,self.apps_mode.get_selected()==1)
+        if not force and key==self.apps_key and (self.app_day!=today or time.monotonic()-self.apps_updated<60):return
+        if self.apps_busy:self.apps_pending=True;return
+        self.apps_busy=True
+        def worker():
+            try:
+                if self.smoke:
+                    result={'day':key[0],'coverage':3600,'total_cpu':100,'apps':[{'name':'org.mozilla.Firefox','cpu_seconds':70,'share':70},{'name':'org.gnome.TextEditor','cpu_seconds':30,'share':30}]}
+                else:result=daily_app_usage(DEFAULT,key[0],on_battery=key[1])
+                GLib.idle_add(self.render_apps,key,result,None)
+            except Exception as exc:GLib.idle_add(self.render_apps,key,None,str(exc))
+        threading.Thread(target=worker,daemon=True).start()
+    def render_apps(self,key,result,error):
+        self.apps_busy=False
+        pending=self.apps_pending;self.apps_pending=False
+        if self.closed:return False
+        if key!=(self.app_day,self.apps_mode.get_selected()==1):
+            self.refresh_apps(force=True);return False
+        if error:self.apps_coverage.set_text('Unable to read app usage: '+error);return False
+        self.apps_key=key;self.apps_updated=time.monotonic()
+        today=datetime.date.today()
+        self.apps_date.set_text(('Today, ' if key[0]==today else '')+key[0].strftime('%d %B %Y'))
+        self.apps_list.remove_all()
+        def duration(sec):
+            if sec<60:return f'{sec:.1f} s'
+            if sec<3600:return f'{sec/60:.1f} min'
+            return f'{sec/3600:.1f} h'
+        rows=result['apps']
+        self.apps_coverage.set_text(f"{len(rows)} apps · {duration(result['coverage'])} sampled · {duration(result['total_cpu'])} total CPU time" if result['coverage'] else 'No comparable samples for this day and filter yet.')
+        for app in rows[:64]:
+            title,gicon=self.display_app(app['name'])
+            r=Adw.ActionRow(title=GLib.markup_escape_text(title),subtitle=f"{duration(app['cpu_seconds'])} CPU time")
+            img=Gtk.Image.new_from_gicon(gicon or Gio.ThemedIcon.new('application-x-executable-symbolic'));img.set_pixel_size(36);r.add_prefix(img)
+            v=label(f"{app['share']:.1f}%","numeric");v.set_valign(Gtk.Align.CENTER);r.add_suffix(v)
+            self.apps_list.append(r)
+        if not rows:
+            self.apps_list.append(Adw.ActionRow(title='No app activity recorded',subtitle='Select another day or allow two samples to accumulate.'))
+        if len(rows)>64:self.apps_list.append(Adw.ActionRow(title=f'{len(rows)-64} more apps not shown'))
+        if pending:self.refresh_apps(force=True)
+        return False
     def page(self,key,title):
         scroll=Gtk.ScrolledWindow();scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
         clamp=Adw.Clamp(maximum_size=880,tightening_threshold=600)
@@ -261,7 +369,11 @@ class Window(Adw.ApplicationWindow):
         try:self.config.set_text(draft(self.cap.get_value_as_int(),self.rate.get_value_as_int())+'\nDraft only — existing service remains unchanged.')
         except ValueError as e:self.config.set_text(str(e))
     def refresh(self,force=False):
-        if self.busy or self.closed:return not self.closed
+        if self.closed:return False
+        if self.stack.get_visible_child_name()=='apps':
+            self.refresh_apps(force=force)
+            return True
+        if self.busy:return True
         self.busy=True;hours=self.hours
         need_history=force or self.history_cache is None or self.history_hours!=hours or time.monotonic()-self.history_updated>=30
         cache=self.history_cache
@@ -337,14 +449,6 @@ class Window(Adw.ApplicationWindow):
         self.coverage.set_text(f"Net battery energy estimate · {d['covered_hours']:.2f} hours of valid data")
         self.suspend_ok.set_text(fmt(d.get('suspend_ok'),'',0));self.suspend_fail.set_text(fmt(d.get('suspend_fail'),'',0))
         if history_changed:
-            for row in self.app_impact_rows:self.app_impact_group.remove(row)
-            self.app_impact_rows=[]
-            for app in d.get('app_impact',[]):
-                detail=f"{app['cpu_seconds']:.1f} s CPU · {app['battery_cpu_seconds']:.1f} s on battery · {app['core_pct']:.1f}% of one core"
-                row,_=action(app['name'],detail,app['impact']);self.app_impact_group.add(row);self.app_impact_rows.append(row)
-            if not self.app_impact_rows:
-                row,_=action('Waiting for app CPU counter samples' if not d.get('app_coverage') else 'No recorded app CPU activity',value='—')
-                self.app_impact_group.add(row);self.app_impact_rows.append(row)
             for r in self.wake_rows:self.wakes.remove(r)
             self.wake_rows=[]
             for name,count in d['wakes'] or [('No wakeup history',0)]:
@@ -428,6 +532,8 @@ class App(Adw.Application):
                 .battery-progress trough, .battery-progress progress { min-height: 9px; border-radius: 8px; }
                 .battery-progress progress { background: #33b982; }
                 .numeric { font-weight: 600; }
+                .erhai-nav row.active-tab { background-color: alpha(@accent_color,0.18); color: @window_fg_color; border-radius: 10px; }
+                .erhai-nav row.active-tab:hover { background-color: alpha(@accent_color,0.23); }
                 .danger-banner { padding: 12px; border-radius: 12px; background: alpha(@error_color,0.16); color: @error_color; font-weight: 700; }
             """)
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
