@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 import argparse, datetime, sys, threading, io, time, json, os, re
-# Lightweight static dashboard; honor an explicit renderer override.
-os.environ.setdefault('GSK_RENDERER','cairo')
+# Let GTK select its native renderer rather than forcing software rendering.
+# GSK_RENDERER remains available as an explicit opt-in troubleshooting override.
 import cairo
 from pathlib import Path
 import gi
