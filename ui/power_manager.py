@@ -177,10 +177,10 @@ class Window(Adw.ApplicationWindow):
         hero=card(10);hero.add_css_class('hero-card')
         h=Gtk.Box(spacing=14);h.append(icon('battery-good-symbolic',38))
         titlecol=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
-        titlecol.append(label('Battery level','dim-label'));self.pct=label('—','hero-value');titlecol.append(self.pct);titlecol.set_hexpand(True);h.append(titlecol)
+        titlecol.append(label('Battery level','dim-label'));self.pct=label('—','hero-value');titlecol.append(self.pct);self.runtime_label=label('Calculating…','heading');titlecol.append(self.runtime_label);titlecol.set_hexpand(True);h.append(titlecol)
         self.pill=label('Reading…','status-pill');self.pill.set_valign(Gtk.Align.CENTER);h.append(self.pill);hero.append(h)
         self.progress=Gtk.ProgressBar();self.progress.add_css_class('battery-progress');hero.append(self.progress)
-        self.runtime_label=label('Calculating…','heading');hero.append(self.runtime_label);self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
+        self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
         # Two uncluttered metric tiles.
         self.cards={};self.metric_cards={}
         grid=Gtk.Grid(column_spacing=14,row_spacing=14,column_homogeneous=True)
