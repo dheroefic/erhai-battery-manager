@@ -4,6 +4,9 @@ set -eu
 umask 022
 cd "$(dirname "$0")"
 version="${1:-0.5.5}"
+architecture="${2:-all}"
+if [ "$#" -gt 2 ]; then echo "Usage: $0 [version] [all|arm64|amd64]" >&2; exit 2; fi
+case "$architecture" in all|arm64|amd64) ;; *) echo "Unsupported package architecture: $architecture" >&2; exit 2;; esac
 case "$version" in ''|*[!0-9A-Za-z.+~:-]*|[!0-9]*) echo "Invalid Debian version"; exit 2;; esac
 # Restrict filename to versions without epoch, to avoid ambiguity.
 case "$version" in *:*) echo "Epoch versions are not supported by this local builder"; exit 2;; esac
@@ -40,7 +43,7 @@ StartupNotify=true
 DESKTOP
 install -m 0644 TELEMETRY.md "$stage/usr/share/doc/$pkg/"
 cat > "$stage/usr/share/doc/$pkg/README.Debian" <<'DOC'
-Local personal package for OnePlus Erhai.
+Erhai Battery Manager for GNOME/Linux.
 Only the native app and read-only telemetry collector are packaged. The package
 does not automatically enable a timer, install a kernel, change charge policy,
 or install the experimental thermal enforcement / protection settings API.
@@ -52,8 +55,8 @@ DB. A previous user-local installation must be switched to the packaged units
 using switch-to-deb.sh from the project source; systemd unit names are identical.
 DOC
 cat > "$stage/usr/share/doc/$pkg/copyright" <<'COPYRIGHT'
-Erhai Battery Manager (local personal project).
-This is a private local package; no redistribution license is asserted.
+Erhai Battery Manager.
+Source is publicly viewable; no redistribution license is asserted.
 COPYRIGHT
 size="$(du -sk "$stage/usr" | cut -f1)"
 cat > "$stage/DEBIAN/control" <<CONTROL
@@ -61,7 +64,7 @@ Package: $pkg
 Version: $version
 Section: utils
 Priority: optional
-Architecture: all
+Architecture: $architecture
 Maintainer: Erhai local build <local@example.invalid>
 Installed-Size: $size
 Depends: python3 (>= 3.10), python3-gi, python3-cairo, gir1.2-gtk-4.0 (>= 4.10), gir1.2-adw-1 (>= 1.4), systemd
@@ -72,9 +75,9 @@ CONTROL
 # Package metadata check, never installs.
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$stage/usr/share/applications/io.erhai.PowerManager.desktop"; fi
 mkdir -p dist
-out="dist/${pkg}_${version}_all.deb"
+out="dist/${pkg}_${version}_${architecture}.deb"
 test ! -e "$out" || { echo "Already exists: $out (choose a new version)"; exit 1; }
 dpkg-deb --build --root-owner-group "$stage" "$out"
 dpkg-deb --info "$out"
-sha256sum "$out" > "$out.sha256"
+(cd dist && sha256sum "${out##*/}") > "$out.sha256"
 echo "Built: $out"

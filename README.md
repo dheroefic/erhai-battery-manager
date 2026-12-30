@@ -4,7 +4,8 @@ A lightweight native GNOME/Libadwaita battery monitor. It works with standard Li
 
 ## Features
 
-- Battery percentage, net battery power and temperature, when the driver exposes them.
+- Battery percentage, estimated remaining runtime, net battery power and temperature, when the driver exposes them.
+- Calendar-day app activity rankings with CPU time and CPU share (a proxy, not true per-app battery energy).
 - SQLite history (14-day rolling retention, bounded size), battery energy estimates, wake sources, suspend duration and estimated unplugged endpoint battery drain.
 - Battery health and cycle count only when reported; known full/design capacity can provide a labeled estimate.
 - Observed USB protocol and, on Erhai, explicit driver-journal PPS/SuperVOOC events. These are not measured adapter wattage.
@@ -15,12 +16,17 @@ A generic system with multiple batteries displays one deterministic primary batt
 
 ## Install with Debian package
 
+Download the appropriate `.deb` and `SHA256SUMS` from the [GitHub Releases](https://github.com/dheroefic/erhai-battery-manager/releases/latest). Choose `arm64` for ARM64 devices (including Erhai) or `amd64` for x86-64. The application is Python/GTK; the same source is packaged for both architectures. ARM64 has been exercised on Erhai; AMD64 package creation is verified, but physical AMD64 runtime is not yet tested.
+
 ```sh
-./build-deb.sh 0.4.1
-sudo apt install ./dist/erhai-battery-manager_0.4.1_all.deb
+# Run in the directory containing the downloaded files.
+sha256sum --check --ignore-missing SHA256SUMS
+sudo apt install ./erhai-battery-manager_0.5.5_arm64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now erhai-telemetry.timer
 ```
+
+For AMD64, substitute `erhai-battery-manager_0.5.5_amd64.deb`. Upgrades preserve the user-local database; do not uninstall or delete history before upgrading. To build locally, run `./build-deb.sh 0.5.5 arm64` (or `amd64`; omit architecture for a portable `all` package).
 
 If upgrading the old user-local install, use `./switch-to-deb.sh` instead of separately enabling the timer. It preserves the existing SQLite database and backs up the old launcher/unit overrides. No package maintainer script modifies charging, installs a kernel, or enables an extra service.
 
