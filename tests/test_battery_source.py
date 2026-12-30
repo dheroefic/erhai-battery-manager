@@ -29,6 +29,15 @@ class BatterySourceTests(unittest.TestCase):
             self.put(p,'erhai-adsp-usb',{'online':1})
             b=sample_battery(p);self.assertTrue(b['erhai']);self.assertEqual(b['a'],-.4);self.assertEqual(b['w'],-1.6);self.assertEqual(b['health_pct'],100)
             self.assertEqual(b['health_source'],'state_of_health')
+    def test_usb_protocol_reports_selected_type_not_driver_capabilities(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);name='ucsi-source-psy-test'
+            self.put(p,name,{'type':'USB','online':1,'usb_type':'C [PD] PD_PPS'})
+            self.assertEqual(sample_battery(p)['usb_protocol'],{'type':'USB PD','pps_advertised':None})
+            self.put(p,name,{'usb_type':'C PD [PD_PPS]'})
+            self.assertEqual(sample_battery(p)['usb_protocol'],{'type':'USB PD PPS','pps_advertised':True})
+            self.put(p,name,{'online':0})
+            self.assertEqual(sample_battery(p)['usb_protocol'],{'type':'Disconnected','pps_advertised':False})
     def test_no_battery(self):
         with tempfile.TemporaryDirectory() as d:
             b=sample_battery(Path(d));self.assertIsNone(b['pct']);self.assertFalse(b['capabilities']['battery']);self.assertIsNone(b['online'])

@@ -51,8 +51,8 @@ def usb_report(root,online):
         active=re.search(r'\[([^\]]+)\]',raw)
         if active:
             typ={'PD':'USB PD','PD_PPS':'USB PD PPS','C':'USB Type-C','SDP':'USB SDP','DCP':'USB DCP','CDP':'USB CDP'}.get(active[1],active[1])
-            return {'type':typ,'pps_advertised':'PD_PPS' in raw.split() or active[1]=='PD_PPS'}
-    return {'type':'Not reported','pps_advertised':False}
+            return {'type':typ,'pps_advertised':True if active[1]=='PD_PPS' else None}
+    return {'type':'Not reported','pps_advertised':None}
 
 def protocol_from_events(events):
     """Sort by journal timestamp: journalctl --grep -n may return newest first."""

@@ -87,7 +87,9 @@ def sample_battery(root=Path('/')):
     typ=active[1] if active else raw if raw and len(raw.split())==1 else None
     if not typ and report and read(report/'type')=='Mains':typ='AC'
     names={'PD':'USB PD','PD_PPS':'USB PD PPS','C':'USB Type-C','SDP':'USB SDP','DCP':'USB DCP','CDP':'USB CDP'}
-    b['usb_protocol']={'type':'Disconnected' if online==0 else names.get(typ,typ) or 'Not reported','pps_advertised':bool(raw and 'PD_PPS' in raw.replace('[','').replace(']','').split())}
+    # usb_type lists driver-supported types; only the bracketed selection is active.
+    # Non-active PD_PPS is not proof that the attached adapter offers an APDO.
+    b['usb_protocol']={'type':'Disconnected' if online==0 else names.get(typ,typ) or 'Not reported','pps_advertised':False if online==0 else True if typ=='PD_PPS' else None}
     caps['protocol']=bool(typ or erhai or any((p/'usb_type').exists() for p in supplies(root)))
     # Retain existing schema for journal and analytics; these are reported, not measured VOOC input.
     b['usb_type']=raw;b['usb_reported_v']=number(report/'voltage_now',1_000_000) if report else None

@@ -510,7 +510,6 @@ class Window(Adw.ApplicationWindow):
 
         self.status.set_text(f"{b.get('status') or ('No system battery detected' if not b.get('capabilities',{}).get('battery',True) else 'Unknown')}   ·   Pack {fmt(b.get('v'),' V',2)}   ·   Battery current {fmt(b.get('a'),' A',2)}")
         proto=b.get('usb_protocol',{}); reported=proto.get('type','Not reported')
-        if proto.get('pps_advertised') and reported=='USB PD':reported+=' (PPS advertised)'
         obs=d.get('fastcharge_obs')
         if b.get('online')==1 and obs:
             rated=obs.get('request_a')

@@ -37,7 +37,7 @@ class ModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);u=p/'sys/class/power_supply/ucsi-source-psy-test';u.mkdir(parents=True)
             (u/'online').write_text('1');(u/'usb_type').write_text('C [PD] PD_PPS')
-            self.assertEqual(usb_report(p,1),{'type':'USB PD','pps_advertised':True})
+            self.assertEqual(usb_report(p,1),{'type':'USB PD','pps_advertised':None})
             (u/'usb_type').write_text('C PD [PD_PPS]')
             self.assertEqual(usb_report(p,1)['type'],'USB PD PPS')
             self.assertEqual(usb_report(p,0)['type'],'Disconnected')
