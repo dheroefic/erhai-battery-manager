@@ -15,7 +15,7 @@ except (ImportError,ValueError):
     DesktopAppInfo=Gio.DesktopAppInfo
 from model import live, history, mock, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, runtime_estimate
 from charge_control import apply_local, UPSTREAM_DEFAULTS
-from temperature_alarm import load as load_alarm, save as save_alarm, notify as notify_alarm
+from temperature_alarm import load as load_alarm, save as save_alarm, notify as notify_alarm, message as alarm_message
 
 def label(text='', cls=None, wrap=False):
     l=Gtk.Label(label=text,xalign=0,wrap=wrap)
@@ -255,7 +255,7 @@ class Window(Adw.ApplicationWindow):
         protection.append(pg);self.settings_group=pg
         buttons=Gtk.Box(spacing=8);buttons.set_halign(Gtk.Align.START)
         b=Gtk.Button(label='Apply');b.add_css_class('suggested-action');b.connect('clicked',self.apply_charge);buttons.append(b);self.preview_button=b
-        self.reset_button=Gtk.Button(label='Reset to upstream defaults');self.reset_button.set_tooltip_text('TheMojoMan: 80% / 2000 mA. Apply to confirm.');self.reset_button.connect('clicked',self.reset_charge);buttons.append(self.reset_button)
+        self.reset_button=Gtk.Button(label='Reset defaults');self.reset_button.set_tooltip_text('TheMojoMan: 80% / 2000 mA. Apply to confirm.');self.reset_button.connect('clicked',self.reset_charge);buttons.append(self.reset_button)
         self.charge_buttons=buttons;protection.append(buttons)
         self.charge_notice=label('Checking kernel capabilities…','dim-label',True);protection.append(self.charge_notice)
         self.config=label('','dim-label',True);protection.append(self.config)
@@ -471,14 +471,23 @@ class Window(Adw.ApplicationWindow):
         try:
             config={'enabled':self.alarm_enable.get_active(),'low':self.alarm_low.get_value_as_int(),'high':self.alarm_high.get_value_as_int()}
             save_alarm(config);self.alarm_settings=config
-            self.alarm_notice.set_text('Saved. Uses the existing telemetry timer; no administrator access needed.')
+            self.alarm_notice.set_text('Alarms saved.')
         except (OSError,ValueError) as e:self.alarm_notice.set_text(str(e))
     def test_alarm(self,_button,kind):
         if self.smoke or self.alarm_test_busy:return
         self.alarm_test_busy=True
         threshold=(self.alarm_low if kind=='low' else self.alarm_high).get_value_as_int()
+        # Notification servers can accept but suppress a banner (focused app,
+        # lock screen or fullscreen). Explicit previews must always be visible.
+        title,body=alarm_message(kind,threshold,threshold,True)
+        if hasattr(Adw,'AlertDialog'):
+            dialog=Adw.AlertDialog(heading=title,body=body)
+            dialog.add_response('close','Dismiss');dialog.set_default_response('close');dialog.set_close_response('close');dialog.present(self)
+        else:
+            dialog=Adw.MessageDialog(transient_for=self,modal=True,heading=title,body=body)
+            dialog.add_response('close','Dismiss');dialog.set_default_response('close');dialog.set_close_response('close');dialog.present()
         def worker():
-            try:notify_alarm(kind,threshold,threshold,True);msg='Test notification sent. No charging or protection settings changed.'
+            try:notify_alarm(kind,threshold,threshold,True);msg='Test sent.'
             except Exception as e:msg=str(e)
             GLib.idle_add(self.alarm_test_finished,msg)
         threading.Thread(target=worker,daemon=True).start()
@@ -492,7 +501,7 @@ class Window(Adw.ApplicationWindow):
     def reset_charge(self,*_):
         if self.charge_busy or self.charge_info.get('kind') not in ('erhai','unified'):return
         self.cap.set_value(UPSTREAM_DEFAULTS[0]);self.set_rate_value(UPSTREAM_DEFAULTS[1])
-        self.charge_dirty=True;self.config.set_text('Upstream defaults selected. Press Apply to save.')
+        self.charge_dirty=True;self.config.set_text('Defaults selected. Press Apply.')
     def apply_charge(self,*_):
         if self.charge_busy or not self.charge_info.get('available') or self.smoke:return
         self.charge_busy=True;self.preview_button.set_sensitive(False);self.reset_button.set_sensitive(False)
@@ -524,7 +533,9 @@ class Window(Adw.ApplicationWindow):
         self.reset_button.set_sensitive(not self.charge_busy)
         self.cap.set_sensitive(not self.charge_busy);self.rate.set_sensitive(not self.charge_busy)
         persistence='Saved through the existing boot service.' if info.get('persist') else 'Runtime setting; persistence depends on the system.'
-        self.charge_notice.set_text((info.get('reason') or 'Charging controls unavailable.')+(' '+persistence if supported else ''))
+        reason=info.get('reason') or 'Charging controls unavailable.'
+        self.charge_notice.set_tooltip_text((reason+' '+persistence) if supported else reason)
+        self.charge_notice.set_text(('Admin approval required' if info.get('auth') else 'Ready to apply') if info.get('available') else reason)
         if not self.charge_dirty and not self.charge_busy:
             self.charge_syncing=True
             try:
