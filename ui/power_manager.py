@@ -1,5 +1,7 @@
 #!/usr/bin/python3
-import argparse, datetime, sys, threading, io, time, json
+import argparse, datetime, sys, threading, io, time, json, os
+# Lightweight static dashboard; honor an explicit renderer override.
+os.environ.setdefault('GSK_RENDERER','cairo')
 import cairo
 from pathlib import Path
 import gi

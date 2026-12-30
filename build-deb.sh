@@ -3,7 +3,7 @@
 set -eu
 umask 022
 cd "$(dirname "$0")"
-version="${1:-0.4.1}"
+version="${1:-0.4.2}"
 case "$version" in ''|*[!0-9A-Za-z.+~:-]*|[!0-9]*) echo "Invalid Debian version"; exit 2;; esac
 # Restrict filename to versions without epoch, to avoid ambiguity.
 case "$version" in *:*) echo "Epoch versions are not supported by this local builder"; exit 2;; esac
