@@ -235,6 +235,27 @@ class Window(Adw.ApplicationWindow):
         active=[key for key,row in self.nav_rows.items() if row.has_css_class('active-tab')]
         if self.stack.get_visible_child_name()!='apps' or active!=['apps'] or self.apps_list.get_row_at_index(1) is None:
             print('Apps view smoke assertion failed',file=sys.stderr);app.quit();return False
+        # Test what is actually painted, not just the selection flag. Simulate
+        # the non-selected row retaining pointer hover after a touch.
+        inactive=self.nav_rows['activity'];active_row=self.nav_rows['apps']
+        inactive.set_state_flags(Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.FOCUSED,False)
+        def painted_alpha(row):
+            snap=Gtk.Snapshot.new()
+            snap.render_background(row.get_style_context(),0,0,64,64)
+            node=snap.to_node()
+            if node is None:return 0
+            texture=self.get_renderer().render_texture(node,None)
+            img=cairo.ImageSurface.create_from_png(io.BytesIO(texture.save_to_png_bytes().get_data()))
+            img.flush()
+            return int(img.get_data()[32*img.get_stride()+32*4+3]) if img.get_format()==cairo.FORMAT_ARGB32 else 255
+        try:
+            inactive_alpha=painted_alpha(inactive);active_alpha=painted_alpha(active_row)
+            print(f'Row hover CSS test: inactive alpha={inactive_alpha}; active alpha={active_alpha}')
+            if inactive_alpha!=0 or active_alpha==0:
+                print('Sidebar background rendering assertion failed',file=sys.stderr);app.quit();return False
+        except (TypeError,AttributeError,GLib.Error,IndexError) as exc:
+            print('Sidebar pixel smoke unavailable: '+str(exc),file=sys.stderr);app.quit();return False
+        inactive.unset_state_flags(Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.FOCUSED)
         print('Apps view smoke: two rows rendered; exactly one matching active tab')
         app.quit();return False
     def select_page(self,_,row):
@@ -520,7 +541,7 @@ class App(Adw.Application):
     def do_activate(self):
         win=self.get_active_window()
         if not win:
-            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_LIGHT if self.smoke and os.environ.get('ERHAI_SMOKE_LIGHT')=='1' else Adw.ColorScheme.DEFAULT)
             css=Gtk.CssProvider()
             css.load_from_data(b"""
                 .power-card { padding: 20px; border-radius: 18px; background: @card_bg_color; color: @card_fg_color; }
@@ -532,8 +553,28 @@ class App(Adw.Application):
                 .battery-progress trough, .battery-progress progress { min-height: 9px; border-radius: 8px; }
                 .battery-progress progress { background: #33b982; }
                 .numeric { font-weight: 600; }
-                .erhai-nav row.active-tab { background-color: alpha(@accent_color,0.18); color: @window_fg_color; border-radius: 10px; }
-                .erhai-nav row.active-tab:hover { background-color: alpha(@accent_color,0.23); }
+                /* Native hover/focus remains after touchscreen release. Never draw a
+                   second filled tab; keyboard focus can retain its outline. */
+                .erhai-nav row.erhai-nav-row:not(.active-tab),
+                .erhai-nav row.erhai-nav-row:not(.active-tab):hover,
+                .erhai-nav row.erhai-nav-row:not(.active-tab):active,
+                .erhai-nav row.erhai-nav-row:not(.active-tab):focus,
+                .erhai-nav row.erhai-nav-row:not(.active-tab):selected {
+                    background-color: transparent;
+                    background-image: none;
+                    box-shadow: none;
+                    transition: none;
+                }
+                .erhai-nav row.erhai-nav-row.active-tab,
+                .erhai-nav row.erhai-nav-row.active-tab:hover,
+                .erhai-nav row.erhai-nav-row.active-tab:focus,
+                .erhai-nav row.erhai-nav-row.active-tab:selected {
+                    background-color: alpha(@accent_color,0.18);
+                    background-image: none;
+                    color: @window_fg_color;
+                    border-radius: 10px;
+                    transition: none;
+                }
                 .danger-banner { padding: 12px; border-radius: 12px; background: alpha(@error_color,0.16); color: @error_color; font-weight: 700; }
             """)
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
