@@ -1,0 +1,425 @@
+#!/usr/bin/python3
+import argparse, datetime, sys, threading, io, time, json
+import cairo
+from pathlib import Path
+import gi
+gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')
+from gi.repository import Gtk, Adw, GLib, Gdk
+from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display
+
+def label(text='', cls=None, wrap=False):
+    l=Gtk.Label(label=text,xalign=0,wrap=wrap)
+    if cls: l.add_css_class(cls)
+    return l
+
+def section(title, subtitle=None):
+    box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+    box.append(label(title,'title-2'))
+    if subtitle: box.append(label(subtitle,'dim-label',True))
+    return box
+
+def fmt(v,suffix='',precision=1):
+    return '—' if v is None else f'{v:.{precision}f}{suffix}'
+
+class Plot(Gtk.Picture):
+    def __init__(self, field, limits, suffix, color, compact=False):
+        super().__init__(); self.field=field;self.limits=limits;self.suffix=suffix;self.color=color;self.data={};self.compact=compact
+        self.set_size_request(-1,165);self.set_can_shrink(True);self.set_content_fit(Gtk.ContentFit.CONTAIN);self.set_hexpand(True)
+    def update(self,d):
+        self.data=d
+        width,height=(375,185) if self.compact else (760,205)
+        surface=cairo.ImageSurface(cairo.FORMAT_ARGB32,width,height)
+        cr=cairo.Context(surface)
+        self.draw(None,cr,width,height)
+        buf=io.BytesIO();surface.write_to_png(buf)
+        self.set_paintable(Gdk.Texture.new_from_bytes(GLib.Bytes.new(buf.getvalue())))
+    def draw(self,_,cr,w,h):
+        if w<100 or h<70:return
+        left,right,top,bottom=52,w-15,12,h-34
+        dark=Adw.StyleManager.get_default().get_dark()
+        fg=(.88,.91,.94) if dark else (.16,.20,.24)
+        rows=self.data.get('rows',[])
+        low,high=self.limits
+        if self.field=='w':
+            vals=[r['battery'].get('w') for r in rows]
+            vals=[v for v in vals if isinstance(v,(int,float))]
+            bound=max(10,max((abs(v) for v in vals),default=0))
+            low,high=-bound,bound
+        def y(v): return bottom-(v-low)/(high-low)*(bottom-top)
+        st,en=self.data.get('start',0),self.data.get('end',1)
+        def x(t): return left+(t-st)/max(en-st,1)*(right-left)
+        cr.set_line_width(1);cr.set_font_size(14)
+        for i in range(5):
+            v=low+(high-low)*i/4;yy=y(v)
+            cr.set_source_rgba(*fg,.12);cr.move_to(left,yy);cr.line_to(right,yy);cr.stroke()
+            cr.set_source_rgb(*fg);cr.move_to(0,yy+4);cr.show_text(f'{v:.0f}{self.suffix}')
+        # Only shade charger intervals when both adjacent observations agree.
+        for a,b in zip(rows,rows[1:]):
+            if b['ts']-a['ts']<=180 and a['battery'].get('online')==b['battery'].get('online')==1:
+                cr.set_source_rgba(.18,.71,.47,.12);cr.rectangle(x(a['ts']),top,max(0,x(b['ts'])-x(a['ts'])),bottom-top);cr.fill()
+        prev=None
+        cr.set_source_rgb(*self.color);cr.set_line_width(2.3)
+        for r in rows:
+            val=r['battery'].get(self.field)
+            if not isinstance(val,(int,float)) or not low<=val<=high:
+                prev=None;continue
+            xx,yy=x(r['ts']),y(val)
+            if prev is not None and r['ts']-prev[0]<=180:
+                cr.move_to(prev[1],prev[2]);cr.line_to(xx,yy);cr.stroke()
+            else:
+                cr.arc(xx,yy,2,0,6.283);cr.fill()
+            prev=(r['ts'],xx,yy)
+        cr.set_source_rgb(*fg)
+        for fraction in ((0,.5,1) if self.compact else (0,.25,.5,.75,1)):
+            t=st+(en-st)*fraction;s=datetime.datetime.fromtimestamp(t).strftime('%H:%M')
+            cr.move_to(min(right-30,max(left,x(t)-12)),h-7);cr.show_text(s)
+        if not rows:
+            cr.set_source_rgba(*fg,.65);cr.move_to(left+10,(top+bottom)/2);cr.show_text('No history yet — waiting for telemetry.')
+
+def card(spacing=12):
+    b=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=spacing)
+    b.add_css_class('power-card');return b
+
+def icon(name,size=20):
+    i=Gtk.Image.new_from_icon_name(name);i.set_pixel_size(size);return i
+
+def group(title,description=None):
+    g=Adw.PreferencesGroup(title=title)
+    if description:g.set_description(description)
+    return g
+
+def action(title,sub=None,value=None):
+    r=Adw.ActionRow(title=GLib.markup_escape_text(title))
+    if sub:r.set_subtitle(GLib.markup_escape_text(sub))
+    if value is not None:
+        l=label(value,'numeric');l.set_halign(Gtk.Align.END);r.add_suffix(l)
+        return r,l
+    return r
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self,app,smoke=False):
+        super().__init__(application=app,title='Erhai Battery Manager',default_width=1040,default_height=760)
+        self.smoke=smoke;self.busy=False;self.closed=False;self.hours=24;self.initial=True
+        self.history_cache=None;self.history_updated=0;self.history_hours=None
+        self.pref_path=Path.home()/'.config/erhai-power-manager/ui.json'
+        try: self.refresh_interval=int(json.loads(self.pref_path.read_text()).get('refresh_seconds',5))
+        except (OSError,ValueError,TypeError):self.refresh_interval=5
+        if self.refresh_interval not in (2,5,10,30):self.refresh_interval=5
+        self.timer_id=None
+        self.stack=Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.pages={}
+        sidebar=Adw.ToolbarView()
+        sideheader=Adw.HeaderBar();sideheader.set_title_widget(Adw.WindowTitle(title='Battery Manager'))
+        sidebar.add_top_bar(sideheader)
+        sidebox=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10)
+        sidebox.set_margin_top(10);sidebox.set_margin_bottom(12);sidebox.set_margin_start(10);sidebox.set_margin_end(10)
+        nav=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE);nav.add_css_class('navigation-sidebar')
+        self.nav=nav;self.sidebar_values={};self.nav_rows={}
+        for key,title,ic,description in [
+            ('overview','Battery','battery-symbolic','Live status'),
+            ('activity','Activity','utilities-system-monitor-symbolic','Wakeups and events'),
+            ('protection','Protection','security-high-symbolic','Charging limits')]:
+            row=Gtk.ListBoxRow();row.key=key
+            shell=Gtk.Box(spacing=12);shell.set_margin_top(10);shell.set_margin_bottom(10);shell.set_margin_start(8);shell.set_margin_end(8)
+            shell.append(icon(ic,26))
+            col=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3);col.append(label(title,'heading'))
+            sub=label(description,'caption');col.append(sub);self.sidebar_values[key]=sub;col.set_hexpand(True)
+            shell.append(col);row.set_child(shell);nav.append(row);self.nav_rows[key]=row
+        sidebox.append(nav)
+        spacer=Gtk.Box();spacer.set_vexpand(True);sidebox.append(spacer)
+        sidebar.set_content(sidebox)
+        content=Adw.ToolbarView()
+        header=Adw.HeaderBar();self.title=Adw.WindowTitle(title='Battery',subtitle='OnePlus Erhai');header.set_title_widget(self.title)
+        refresh=Gtk.Button(icon_name='view-refresh-symbolic',tooltip_text='Refresh');refresh.connect('clicked',lambda *_: self.refresh(force=True));header.pack_end(refresh)
+        speed=Gtk.DropDown.new_from_strings(['2 s','5 s','10 s','30 s']);speed.set_selected((2,5,10,30).index(self.refresh_interval));speed.set_tooltip_text('Live battery refresh interval');speed.connect('notify::selected',lambda w,_:self.set_refresh(w.get_selected()));header.pack_end(speed)
+        content.add_top_bar(header);content.set_content(self.stack)
+        self.split=Adw.NavigationSplitView(sidebar=Adw.NavigationPage(child=sidebar,title='Battery Manager'),content=Adw.NavigationPage(child=content,title='Battery'))
+        self.split.set_min_sidebar_width(205);self.split.set_max_sidebar_width(250);self.set_content(self.split)
+        bp=Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 650sp'))
+        bp.add_setter(self.split,'collapsed',True);self.add_breakpoint(bp)
+        nav.connect('row-selected',self.select_page)
+        overview=self.page('overview','Battery');details=self.page('activity','Activity');protection=self.page('protection','Protection')
+        # Hero: primary metric first, status and temperature visible without scrolling.
+        hero=card(10);hero.add_css_class('hero-card')
+        h=Gtk.Box(spacing=14);h.append(icon('battery-good-symbolic',38))
+        titlecol=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
+        titlecol.append(label('Battery level','dim-label'));self.pct=label('—','hero-value');titlecol.append(self.pct);titlecol.set_hexpand(True);h.append(titlecol)
+        self.pill=label('Reading…','status-pill');self.pill.set_valign(Gtk.Align.CENTER);h.append(self.pill);hero.append(h)
+        self.progress=Gtk.ProgressBar();self.progress.add_css_class('battery-progress');hero.append(self.progress)
+        self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
+        # Two uncluttered metric tiles.
+        self.cards={};self.metric_cards={}
+        grid=Gtk.Grid(column_spacing=14,row_spacing=14,column_homogeneous=True)
+        for i,(key,text,ic) in enumerate([('temp','Battery temperature','weather-clear-symbolic'),('w','Net battery power','power-profile-balanced-symbolic')]):
+            c=card(8);top=Gtk.Box(spacing=9);top.append(icon(ic));top.append(label(text,'dim-label',True));c.append(top)
+            value=label('—','metric-value');c.append(value);grid.attach(c,i,0,1,1);self.cards[key]=value;self.metric_cards[key]=c
+        overview.append(grid)
+        history_head=Gtk.Box(spacing=12);name=label('History','title-3');name.set_hexpand(True);history_head.append(name)
+        self.range_sel=Gtk.DropDown.new_from_strings(['1 hour','6 hours','24 hours']);self.range_sel.set_selected(2);self.range_sel.connect('notify::selected',lambda w,_:self.range_changed(w.get_selected()));history_head.append(self.range_sel);overview.append(history_head)
+        plots=Gtk.Box(spacing=14,homogeneous=True)
+        hist=card(8);hist.append(label('Battery level','heading'));self.chart=Plot('pct',(0,100),'%',(.20,.75,.49),compact=True);hist.append(self.chart);plots.append(hist)
+        temp_hist=card(8);self.temp_history_card=temp_hist;temp_hist.append(label('Battery temperature history','heading',True));self.temp_chart=Plot('temp_c',(0,50),'°',(.92,.58,.23),compact=True);temp_hist.append(self.temp_chart);plots.append(temp_hist)
+        overview.append(plots)
+        narrow=Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 900sp'))
+        narrow.add_setter(plots,'orientation',Gtk.Orientation.VERTICAL);self.add_breakpoint(narrow)
+        self.history_note=label('Collecting samples…','dim-label',True);overview.append(self.history_note)
+        trends=card();self.power_history_card=trends;trends.append(label('Net battery power history','title-3'));self.power_chart=Plot('w',(-15,15),'W',(.29,.58,.90));trends.append(self.power_chart)
+        trends.append(label('Positive = charge into battery; negative = battery drain, not adapter output.','caption',True));overview.append(trends)
+        health=group('Battery information','Actual driver-reported data. Not reported means unavailable, not zero.')
+        self.health_group=health;self.health_fields={};self.health_rows={}
+        for key,title in [('health_pct','Battery health'),('cycle_count','Cycle count'),('health_state','Health status')]:
+            r,l=action(title,value='Not reported');health.add(r);self.health_fields[key]=l;self.health_rows[key]=r
+        overview.append(health)
+        self.guard_banner=Adw.Banner(title='Additional thermal observer');self.guard_banner.set_revealed(False);overview.append(self.guard_banner)
+        self.danger_box=Gtk.Box(spacing=10);self.danger_box.add_css_class('danger-banner')
+        self.danger_box.append(icon('dialog-warning-symbolic',24))
+        self.danger_label=label('',wrap=True);self.danger_label.set_hexpand(True);self.danger_box.append(self.danger_label)
+        self.danger_box.set_visible(False)
+        overview.prepend(self.danger_box)
+        # Activity page
+        act_header=Gtk.Box(spacing=12);act_title=label('Battery activity','title-2');act_title.set_hexpand(True);act_header.append(act_title)
+        self.act_range=Gtk.DropDown.new_from_strings(['1 hour','6 hours','24 hours']);self.act_range.set_selected(2);self.act_range.connect('notify::selected',lambda w,_:self.range_changed(w.get_selected()));act_header.append(self.act_range);details.append(act_header)
+        energy=card();energy.append(label('Energy flow','title-3'))
+        flow=Gtk.Grid(column_spacing=18,column_homogeneous=True)
+        for i,(title,key,style) in enumerate([('Energy added','in','success'),('Energy used','out','dim-label')]):
+            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.append(label(title,'dim-label'))
+            l=label('—','metric-value');box.append(l);setattr(self,'energy_'+key,l);flow.attach(box,i,0,1,1)
+        energy.append(flow);self.coverage=label('Valid sampled intervals only.','dim-label',True);energy.append(self.coverage);details.append(energy)
+        suspend=group('Suspend','Changes in the kernel counters during this period.');self.suspend_group=suspend
+        r,self.suspend_ok=action('Successful suspend cycles',value='—');suspend.add(r)
+        r,self.suspend_fail=action('Failed suspend attempts',value='—');suspend.add(r);details.append(suspend)
+        self.sleep=group('Sleep history','Approximate duration and percentage change between the samples around suspend. Unplugged endpoints do not prove the charger stayed disconnected throughout.');details.append(self.sleep);self.sleep_rows=[]
+        self.state_group=group('Power state','Latest recorded state, not a claim of active charging protocol.')
+        self.state_labels={};self.state_rows={}
+        for key,title in [('flow','Battery flow'),('bypass','Bypass request'),('cooling','CPU cooling state'),('cap','CPU frequency cap'),('thermal','Thermal inhibit'),('stamp','Last policy sample')]:
+            r,l=action(title,value='Not recorded');self.state_group.add(r);self.state_labels[key]=l;self.state_rows[key]=r
+        details.append(self.state_group)
+        self.timeline=group('Power state changes','Observed changes between telemetry samples.');details.append(self.timeline);self.timeline_rows=[]
+        self.wakes=group('Wake sources','Recorded kernel wake events; not per-app energy or guaranteed system resumes.');details.append(self.wakes)
+        self.wake_rows=[]
+        self.events=group('Charging and suspend log events','Event counts from the sampled kernel journal. Not every event is an error.');details.append(self.events);self.event_rows=[]
+        # Protection page: native preference rows, no active writes.
+        self.livegroup=group('Current charging policy','Live and configured values are shown separately.')
+        self.param_labels={};self.param_rows={}
+        for key,title,sub in [
+            ('cap','Charge limit','Configured / current kernel limit'),('rate','Fixed PD current','PPS ceiling shown separately'),('buck','PPS target & buck ICL',None),
+            ('voltage','Pack voltage & temperature limits',None),('bypass','Bypass & watchdog',None),('service','Settings service',None)]:
+            r,l=action(title,sub,'—');self.livegroup.add(r);self.param_labels[key]=l;self.param_rows[key]=r
+        protection.append(self.livegroup)
+        pg=group('Charge settings','Preview only; use existing charging-limits service after kernel validation.')
+        self.cap=Gtk.SpinButton.new_with_range(50,90,1);self.cap.set_value(90)
+        self.rate=Gtk.SpinButton.new_with_range(500,3000,100);self.rate.set_value(3000)
+        for title,sub,control in [('Maximum battery (%)','Limit charge to preserve battery life',self.cap),('Fixed PD max rate (mA)','Not the PPS adapter rating',self.rate)]:
+            row=Adw.ActionRow(title=title,subtitle=sub);control.set_valign(Gtk.Align.CENTER);row.add_suffix(control);pg.add(row)
+        protection.append(pg);self.settings_group=pg
+        b=Gtk.Button(label='Preview configuration');b.add_css_class('suggested-action');b.set_halign(Gtk.Align.START);b.connect('clicked',self.preview);protection.append(b);self.preview_button=b
+        self.config=label('Apply unavailable until unified kernel policy is validated.','dim-label',True);protection.append(self.config)
+        self.connect('close-request',self.on_close)
+        Adw.StyleManager.get_default().connect('notify::dark',self.theme_changed)
+        nav.select_row(nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
+        if smoke: GLib.timeout_add_seconds(2,lambda: (app.quit(),False)[1])
+    def select_page(self,_,row):
+        if not row:return
+        self.stack.set_visible_child_name(row.key)
+        self.title.set_title({'overview':'Battery','activity':'Activity','protection':'Protection'}[row.key])
+        self.split.set_show_content(True)
+    def page(self,key,title):
+        scroll=Gtk.ScrolledWindow();scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+        clamp=Adw.Clamp(maximum_size=880,tightening_threshold=600)
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=18)
+        for m in ('top','bottom','start','end'):getattr(box,'set_margin_'+m)(24)
+        clamp.set_child(box);scroll.set_child(clamp);self.stack.add_named(scroll,key);return box
+    def theme_changed(self,*_):
+        for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(graph.data)
+    def set_refresh(self,index):
+        self.refresh_interval=(2,5,10,30)[index]
+        if self.timer_id: GLib.source_remove(self.timer_id)
+        self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
+        if not self.smoke:
+            try:
+                self.pref_path.parent.mkdir(parents=True,exist_ok=True)
+                tmp=self.pref_path.with_suffix('.tmp')
+                tmp.write_text(json.dumps({'refresh_seconds':self.refresh_interval}))
+                tmp.replace(self.pref_path)
+            except OSError: pass
+        self.refresh()
+    def on_close(self,*_):
+        self.closed=True
+        if self.timer_id:GLib.source_remove(self.timer_id);self.timer_id=None
+        return False
+    def range_changed(self,index):
+        hours=(1,6,24)[index]
+        if hours==self.hours:return
+        self.hours=hours
+        self.range_sel.set_selected(index);self.act_range.set_selected(index)
+        self.refresh(force=True)
+    def preview(self,*_):
+        try:self.config.set_text(draft(self.cap.get_value_as_int(),self.rate.get_value_as_int())+'\nDraft only — existing service remains unchanged.')
+        except ValueError as e:self.config.set_text(str(e))
+    def refresh(self,force=False):
+        if self.busy or self.closed:return not self.closed
+        self.busy=True;hours=self.hours
+        need_history=force or self.history_cache is None or self.history_hours!=hours or time.monotonic()-self.history_updated>=30
+        cache=self.history_cache
+        def worker():
+            try:
+                b,g,s,d=mock() if self.smoke else (*live(),history(DEFAULT,hours) if need_history else cache)
+                if need_history and not self.smoke:d['fastcharge_obs']=last_fastcharge_observation() if b.get('capabilities',{}).get('erhai') else None
+                GLib.idle_add(self.update,b,g,s,d,hours,need_history)
+            except Exception as e: GLib.idle_add(self.fail,str(e))
+        threading.Thread(target=worker,daemon=True).start()
+        return True
+    def fail(self,msg):self.busy=False;self.status.set_text('Unable to read data: '+msg);return False
+    def update_capabilities(self,b,s):
+        c=b.get('capabilities')
+        if not c:return # mock or legacy UI sample
+        native_erhai=c.get('erhai',False)
+        self.metric_cards['temp'].set_visible(c.get('temperature',False))
+        self.metric_cards['w'].set_visible(c.get('power',False))
+        self.temp_history_card.set_visible(c.get('temperature',False))
+        self.chart.compact=c.get('temperature',False)
+        self.power_history_card.set_visible(c.get('power',False))
+        self.protocol.set_visible(c.get('protocol',False))
+        for k,r in self.health_rows.items():r.set_visible(c.get(k,False))
+        self.health_group.set_visible(any(c.get(k,False) for k in self.health_rows))
+        self.wakes.set_visible(c.get('wakeup',False) or bool(self.history_cache and self.history_cache.get('wakes')))
+        self.suspend_group.set_visible(c.get('suspend_stats',False))
+        self.state_rows['cooling'].set_visible(c.get('cpu_cooling',False))
+        self.state_rows['cap'].set_visible(c.get('cpu_caps',False))
+        show_protection=native_erhai or c.get('charge_limit',False)
+        if not show_protection and self.stack.get_visible_child_name()=='protection':
+            self.nav.select_row(self.nav_rows['overview'])
+        self.nav_rows['protection'].set_visible(show_protection)
+        for k,r in self.param_rows.items():r.set_visible(native_erhai or k=='cap' and c.get('charge_limit',False))
+        self.settings_group.set_visible(native_erhai)
+        self.preview_button.set_visible(native_erhai)
+        self.config.set_visible(native_erhai)
+        self.state_rows['bypass'].set_visible(native_erhai)
+        self.state_rows['thermal'].set_visible(native_erhai and s.get('thermal_inhibit') is not None)
+    def update(self,b,g,s,d,hours,history_changed):
+        self.busy=False
+        if self.closed:return False
+        if hours!=self.hours:self.refresh(force=True);return False
+        if history_changed:self.history_cache=d;self.history_updated=time.monotonic();self.history_hours=hours
+        self.update_capabilities(b,s)
+        pct=b.get('pct');self.pct.set_text(fmt(pct,'%',0));self.progress.set_fraction(min(1,max(0,(pct or 0)/100)))
+        self.cards['temp'].set_text(fmt(b.get('temp_c'),' °C'));self.cards['w'].set_text(fmt(b.get('w'),' W'))
+        self.pill.set_text('Plugged in' if b.get('online')==1 else 'On battery' if b.get('online')==0 else 'Unknown')
+        self.status.set_text(f"{b.get('status') or ('No system battery detected' if not b.get('capabilities',{}).get('battery',True) else 'Unknown')}   ·   Pack {fmt(b.get('v'),' V',2)}   ·   Battery current {fmt(b.get('a'),' A',2)}")
+        proto=b.get('usb_protocol',{}); reported=proto.get('type','Not reported')
+        if proto.get('pps_advertised') and reported=='USB PD':reported+=' (PPS advertised)'
+        obs=d.get('fastcharge_obs')
+        if b.get('online')==1 and obs:
+            rated=obs.get('request_a')
+            request=f" · Last request {rated:.1f} A (adapter side)" if rated is not None else ''
+            self.protocol.set_text("Charging protocol: "+obs['name']+" (driver last seen "+datetime.datetime.fromtimestamp(obs['ts']).strftime('%H:%M')+")"+request+" · USB reported: "+reported)
+        elif b.get('online')!=0:self.protocol.set_text(('USB reported: '+reported+' · Fast-charge mode not verified') if b.get('capabilities',{}).get('erhai',True) else 'Power source: '+reported)
+        else:self.protocol.set_text('No adapter connected')
+        self.sidebar_values['overview'].set_text(fmt(pct,'%',0)+('  •  '+fmt(b.get('temp_c'),'°C') if b.get('temp_c') is not None else ''))
+        self.sidebar_values['activity'].set_text(f"{sum(n for _,n in d['wakes']):.0f} wakeups")
+        self.sidebar_values['protection'].set_text('Limit '+fmt(s.get('wanted_cap'),'%',0))
+        self.guard_banner.set_revealed(bool(g));self.guard_banner.set_visible(bool(g));
+        if g:self.guard_banner.set_title('Additional thermal observer: '+f"{g.get('event','unknown')} ({g.get('mode','unknown')})")
+        temp=b.get('temp_c')
+        danger=(g.get('event') in ('hot-trip','cold-trip','sensor-error')) or (temp is not None and (temp>=42 or temp<=5))
+        self.danger_box.set_visible(danger)
+        if danger:
+            why='Battery too hot' if temp is not None and temp>=42 else 'Battery too cold' if temp is not None and temp<=5 else 'Battery temperature unavailable'
+            self.danger_label.set_text('DANGER — '+why+'. Disconnect the charger if charging protection is not confirmed.')
+        if history_changed:
+            for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(d)
+        self.history_note.set_text(f"{len(d['rows'])} recorded samples  ·  Green shading: adapter connected  ·  Gaps: missing data")
+        self.energy_in.set_text(f"{d['charge_wh']:.2f} Wh" if d['covered_hours']>0 else '—');self.energy_out.set_text(f"{d['discharge_wh']:.2f} Wh" if d['covered_hours']>0 else '—')
+        self.coverage.set_text(f"Net battery energy estimate · {d['covered_hours']:.2f} hours of valid data")
+        self.suspend_ok.set_text(fmt(d.get('suspend_ok'),'',0));self.suspend_fail.set_text(fmt(d.get('suspend_fail'),'',0))
+        if history_changed:
+            for r in self.wake_rows:self.wakes.remove(r)
+            self.wake_rows=[]
+            for name,count in d['wakes'] or [('No wakeup history',0)]:
+                display,raw=wake_display(name);r,_=action(display,raw if raw!=display else None,value=str(int(count)) if count else '—')
+                self.wakes.add(r);self.wake_rows.append(r)
+            for r in self.event_rows:self.events.remove(r)
+            self.event_rows=[]
+            for name,count in d['events'] or [('No recorded events',0)]:
+                titles={'pps':'PPS messages','vooc':'VOOC messages','feed_drop':'Charge pump feed drops','pack_stall':'Pack stall events','charge_collapse':'Input voltage collapse','charge_timeout':'Charging timeouts','suspend_entry':'Suspend entries','suspend_exit':'Suspend exits','suspend_inhibitor':'Suspend inhibitors'}
+                r,_=action(titles.get(name,name.replace('_',' ').capitalize()),value=str(count) if count else '—');self.events.add(r);self.event_rows.append(r)
+            # Sleep duration comes from boottime versus monotonic, not timer gaps.
+            for row in self.sleep_rows:self.sleep.remove(row)
+            self.sleep_rows=[]
+            for sleep in reversed(d.get('sleep_sessions',[])):
+                mins=int(sleep['seconds']/60); duration=f'{mins//60} h {mins%60} m' if mins>=60 else f'{mins} min' if mins else f"{sleep['seconds']:.0f} sec"
+                before,after=sleep['before'],sleep['after']
+                subtitle=datetime.datetime.fromtimestamp(sleep['end']).strftime('%d %b %H:%M')+' · '+fmt(before,'%',0)+' → '+fmt(after,'%',0)
+                if sleep['loss_pct'] is None:value='Not comparable'
+                elif sleep['loss_per_hour'] is None:value=f"{sleep['loss_pct']:.0f}% drop"
+                else:value=f"{sleep['loss_pct']:.0f}% · {sleep['loss_per_hour']:.2f}%/h"
+                row,_=action(duration,subtitle,value);self.sleep.add(row);self.sleep_rows.append(row)
+            if not self.sleep_rows:
+                row,_=action('No recorded suspend sessions',value='—');self.sleep.add(row);self.sleep_rows.append(row)
+            pol=d.get('latest_policy') or {}
+            flow={'unplugged':'On battery','net_discharging':'Net discharge while plugged','low_net_charging':'Low net charge','net_charging':'Net charging','near_zero':'Near-zero net flow','unknown':'Unknown'}
+            cooling=[x for x in pol.get('cooling_devices',[]) if 'cpufreq' in str(x.get('type','')).lower()]
+            active=[x for x in cooling if isinstance(x.get('cur_state'),(int,float)) and x['cur_state']>0]
+            caps=[x for x in pol.get('cpu_policies',[]) if x.get('cap_active') is True]
+            values={'flow':flow.get(pol.get('net_flow_state'),'Not recorded'),
+                    'bypass':'On' if pol.get('bypass_requested') is True else 'Off' if pol.get('bypass_requested') is False else 'Not recorded',
+                    'cooling':f"{len(active)} cooling device(s) active" if active else 'No active CPU cooling' if cooling else 'Not recorded',
+                    'cap':f"{len(caps)} policy cap(s) active" if caps else 'No sampled cap' if pol.get('cpu_policies') else 'Not recorded',
+                    'thermal':'Active' if pol.get('thermal_inhibit') is True else 'Inactive' if pol.get('thermal_inhibit') is False else 'Not exposed',
+                    'stamp':datetime.datetime.fromtimestamp(d['policy_ts']).strftime('%H:%M:%S') if d.get('policy_ts') else 'Not recorded'}
+            for key,val in values.items():self.state_labels[key].set_text(val)
+            for row in self.timeline_rows:self.timeline.remove(row)
+            self.timeline_rows=[]
+            for event in reversed(d.get('policy_events',[])):
+                f=event['field'];v=event['value']
+                title={'bypass_requested':'Bypass request','net_flow_state':'Battery flow','thermal_inhibit':'Thermal inhibit','max_soc_live_pct':'Charge limit','cpu_policies':'CPU policy','cooling_devices':'Cooling state','ucsi_ports':'USB connection'}.get(f,f.replace('_',' ').capitalize())
+                if isinstance(v,bool):val='On' if v else 'Off'
+                elif isinstance(v,(dict,list)):val='State changed'
+                else:val=str(v) if v is not None else 'Not reported'
+                if f=='net_flow_state':val=flow.get(v,val)
+                row,_=action(title,datetime.datetime.fromtimestamp(event['ts']).strftime('%H:%M:%S'),val);self.timeline.add(row);self.timeline_rows.append(row)
+            if not self.timeline_rows:
+                row,_=action('No recorded state changes',value='—');self.timeline.add(row);self.timeline_rows.append(row)
+        self.health_fields['health_pct'].set_text(fmt(b.get('health_pct'),'%',1) + (' (estimated)' if b.get('health_source')=='full/design estimate' else '') if b.get('health_pct') is not None else 'Not reported')
+        self.health_fields['cycle_count'].set_text(fmt(b.get('cycle_count'),'',0) if b.get('cycle_count') is not None else 'Not reported')
+        self.health_fields['health_state'].set_text(b.get('health_state') or 'Not reported')
+        parked=s.get('bypass') and s.get('cap')==100 and s.get('wanted_cap') is not None
+        for k,value in {
+            'cap':f"{fmt(s.get('wanted_cap'),'%',0)} / {fmt(s.get('cap'),'%',0)}"+(' (parked)' if parked else ''),
+            'rate':f"{fmt(s.get('fixed_pd_a'),' A')} / PPS {fmt(s.get('pps_max_a'),' A')}",
+            'buck':f"{fmt(s.get('pps_target_a'),' A')} / {fmt(s.get('buck_icl_a'),' A')}",
+            'voltage':f"{fmt(s.get('max_v'),' V',2)} · {fmt(s.get('min_temp'),'°C',0)}–{fmt(s.get('max_temp'),'°C',0)}",
+            'bypass':f"{'On' if s.get('bypass') else 'Off'} · {fmt(s.get('stall'),'',0)} polls",
+            'service':'Existing service found' if s.get('service_present') else 'Not reported'
+        }.items():self.param_labels[k].set_text(value)
+        if self.initial:
+            if s.get('wanted_cap') is not None and 50<=s['wanted_cap']<=90:self.cap.set_value(s['wanted_cap'])
+            if s.get('fixed_pd_a') is not None and .5<=s['fixed_pd_a']<=3:self.rate.set_value(s['fixed_pd_a']*1000)
+            self.initial=False
+        return False
+
+class App(Adw.Application):
+    def __init__(self,smoke):
+        super().__init__(application_id='io.erhai.PowerManager.Smoke' if smoke else 'io.erhai.PowerManager');self.smoke=smoke
+    def do_activate(self):
+        win=self.get_active_window()
+        if not win:
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
+            css=Gtk.CssProvider()
+            css.load_from_data(b"""
+                .power-card { padding: 20px; border-radius: 18px; background: @card_bg_color; color: @card_fg_color; }
+                .hero-card { border: 1px solid alpha(@accent_color,0.35); }
+                
+                .hero-value { font-size: 44px; font-weight: 800; }
+                .metric-value { font-size: 28px; font-weight: 700; }
+                .status-pill { padding: 7px 12px; border-radius: 20px; background: alpha(@success_color,0.14); color: @success_color; font-weight: 600; }
+                .battery-progress trough, .battery-progress progress { min-height: 9px; border-radius: 8px; }
+                .battery-progress progress { background: #33b982; }
+                .numeric { font-weight: 600; }
+                .danger-banner { padding: 12px; border-radius: 12px; background: alpha(@error_color,0.16); color: @error_color; font-weight: 700; }
+            """)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            win=Window(self,self.smoke)
+        win.present()
+if __name__=='__main__':
+    ap=argparse.ArgumentParser();ap.add_argument('--smoke-test',action='store_true');ns=ap.parse_args();sys.exit(App(ns.smoke_test).run([]))
