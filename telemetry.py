@@ -179,6 +179,51 @@ def policy_changes(old,new):
     if ports(a)!=ports(b): changes.append("ucsi_ports")
     return changes
 
+def app_cpu_sample(root=Path("/"), uid=None):
+    """Bounded cgroup-v2 desktop-app CPU counters; no /proc scan or wakeups."""
+    uid=os.getuid() if uid is None else uid
+    base=root/"sys/fs/cgroup/user.slice"/f"user-{uid}.slice"/f"user@{uid}.service"/"app.slice"
+    measured={}
+    try:
+        with os.scandir(base) as entries:
+            for index,entry in enumerate(entries):
+                if index>=256 or len(measured)>=64: break
+                unit=entry.name
+                if not unit.startswith("app-") or not unit.endswith((".scope",".service")): continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):continue
+                    inode=entry.stat(follow_symlinks=False).st_ino
+                    raw=(Path(entry.path)/"cpu.stat").read_text()
+                    match=re.search(r"^usage_usec (\d+)$",raw,re.M)
+                    if not match or entry.stat(follow_symlinks=False).st_ino!=inode:continue
+                    # Systemd scope suffix distinguishes instances; keep the actual
+                    # escaped app identifier, not process cmdline or document names.
+                    name=re.sub(r"-\d+\.scope$","",unit)
+                    if name==unit:name=unit.removesuffix(".service").removesuffix(".scope")
+                    name=name.removeprefix("app-").removeprefix("gnome-")
+                    if name:measured[unit]=[inode,int(match[1]),name[:120]]
+                except (OSError,ValueError):continue
+    except OSError:return None
+    return measured
+
+def app_cpu_delta(old,new):
+    """CPU seconds by app, valid counter pairs only; no energy attribution."""
+    prev=old.get("app_cpu") if old else None
+    current=new.get("app_cpu")
+    if not isinstance(prev,dict) or not isinstance(current,dict):return None
+    if not new.get("interval",{}).get("valid"):return None
+    seconds=new["interval"]["seconds"]
+    if not 0<seconds<=MAX_GAP:return None
+    total=Counter()
+    for key,value in current.items():
+        before=prev.get(key)
+        if not isinstance(before,list) or len(before)!=3 or before[0]!=value[0]:continue
+        delta=value[1]-before[1]
+        if delta<0:continue
+        total[value[2]]+=delta
+    return {"seconds":seconds,"on_battery":old["battery"].get("online")==new["battery"].get("online")==0,
+            "cpu_usec":dict(total)} if total else None
+
 def sample(root=Path("/")):
     sys = root / "sys"
     proc = root / "proc"
@@ -206,6 +251,7 @@ def sample(root=Path("/")):
         "flags":flags, "guard":guard_status(root,time.time()), "ts":time.time(), "boot":read(proc/"sys/kernel/random/boot_id"),
         "mono":time.monotonic(), "boottime":time.clock_gettime(time.CLOCK_BOOTTIME),
         "battery":b, "policy":policy_sample(root,b), "wake":wake, "thermal_c":thermal, "cpu":cpu,
+        "app_cpu":app_cpu_sample(root),
         "gpu_hz":number(sys/"class/devfreq/3d00000.gpu/cur_freq"),
         "suspend":{k:number(sys/"power/suspend_stats"/k) for k in ("success","fail")}
     }
@@ -389,14 +435,25 @@ def collect(data_dir, root=Path("/"), use_journal=True):
     with writer_lock(data_dir),closing(open_db(data_dir)) as db:
         prev=db.execute("SELECT payload FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
         old=json.loads(prev[0]) if prev else None
+        # Keep only one transactional baseline; historical payloads store
+        # deltas, not repeated full cgroup counter snapshots.
+        db.execute("CREATE TABLE IF NOT EXISTS app_cpu_baseline(id INTEGER PRIMARY KEY CHECK(id=1), ts REAL NOT NULL, payload TEXT NOT NULL)")
+        prior=db.execute("SELECT ts,payload FROM app_cpu_baseline WHERE id=1").fetchone()
+        if old and prior and prior[0]==old["ts"]:
+            try:old["app_cpu"]=json.loads(prior[1])
+            except (TypeError,ValueError):pass
         row=sample(root)
         row["interval"]=interval(old,row)
+        row["app_cpu_delta"]=app_cpu_delta(old,row)
+        app_baseline=row.pop("app_cpu",None)
         row["policy_changes"]=policy_changes(old,row)
         row["journal"]=journal(old,row) if use_journal else {"status":"disabled","events":[]}
         with db:
             db.execute("BEGIN IMMEDIATE")
             prune(db,row["ts"])
             if not db_insert(db,row): raise ValueError("timestamp collision; sample not written")
+            db.execute("INSERT INTO app_cpu_baseline(id,ts,payload) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,payload=excluded.payload",
+                       (row["ts"],json.dumps(app_baseline,separators=(",",":"))))
             prune(db,row["ts"])
         # Keep last.json for old readers/rollback. No JSONL samples are appended.
         temp=data_dir/"last.tmp"

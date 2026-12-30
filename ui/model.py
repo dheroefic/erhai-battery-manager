@@ -147,6 +147,7 @@ def history(path=DEFAULT,hours=24,now=None):
     rows=[]
     wakes=Counter(); events=Counter(); charge=discharge=covered=0.0
     suspend_ok=suspend_fail=0; suspend_pairs=0; previous=None
+    app_time=Counter();app_seconds=Counter();app_battery=Counter();app_coverage=0.0
     sleep_sessions=deque(maxlen=8); policy_events=deque(maxlen=12); latest_policy=None; policy_ts=None
     for r in _history_rows(path,cutoff,now):
         # Plots need only four battery fields; aggregate full payload once, then release it.
@@ -166,6 +167,17 @@ def history(path=DEFAULT,hours=24,now=None):
                     sleep_sessions.append({'before':before,'after':after,'seconds':asleep,'end':r['ts'],'loss_pct':loss,'loss_per_hour':loss*3600/asleep if loss is not None and asleep>=600 else None,'offline_endpoints':comparable})
             except (KeyError,TypeError,ValueError):pass
         previous=r
+        impact=r.get("app_cpu_delta")
+        if isinstance(impact,dict):
+            secs=impact.get("seconds")
+            cpus=impact.get("cpu_usec")
+            if isinstance(secs,(int,float)) and 0<secs<=180 and r["ts"]-secs>=cutoff and isinstance(cpus,dict):
+                app_coverage+=secs
+                for name,us in cpus.items():
+                    if isinstance(name,str) and isinstance(us,(int,float)) and 0<=us:
+                        app_time[name]+=us/1e6
+                        app_seconds[name]+=secs
+                        if impact.get("on_battery") is True:app_battery[name]+=us/1e6
         pol=r.get('policy')
         if isinstance(pol,dict):
             latest_policy=pol;policy_ts=r['ts']
@@ -178,7 +190,14 @@ def history(path=DEFAULT,hours=24,now=None):
             for n,d in i.get('wake_delta',{}).items(): wakes[n]+=d.get('wakeup_count',0)
         for e in r.get('journal',{}).get('events',[]):
             if e.get('ts_us',r['ts']*1e6)>=cutoff*1e6:events.update(e.get('codes',[]))
-    return {'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
+    app_impact=[]
+    for name,cpu_seconds in app_time.most_common(10):
+        if cpu_seconds<=0:continue
+        ratio=cpu_seconds/app_seconds[name]
+        impact="High" if ratio>=0.10 else "Medium" if ratio>=1/60 else "Low"
+        app_impact.append({"name":name,"cpu_seconds":cpu_seconds,"battery_cpu_seconds":app_battery[name],
+                           "core_pct":100*ratio,"impact":impact,"observed_seconds":app_seconds[name]})
+    return {'app_impact':app_impact,'app_coverage':app_coverage,'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
 
 def draft(cap, rate):
     if not isinstance(cap,int) or not 50<=cap<=90: raise ValueError('Charge limit must be 50–90%.')

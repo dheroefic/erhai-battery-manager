@@ -187,6 +187,8 @@ class Window(Adw.ApplicationWindow):
             box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.append(label(title,'dim-label'))
             l=label('—','metric-value');box.append(l);setattr(self,'energy_'+key,l);flow.attach(box,i,0,1,1)
         energy.append(flow);self.coverage=label('Valid sampled intervals only.','dim-label',True);energy.append(self.coverage);details.append(energy)
+        self.app_impact_group=group('App energy impact (CPU proxy)','CPU time in tracked desktop cgroups; not measured energy. Low < 1 s/min, Medium 1–6 s/min, High ≥ 6 s/min of one CPU core. GPU, app wakeups and apps without counters are not attributed.')
+        self.app_impact_rows=[];details.append(self.app_impact_group)
         suspend=group('Suspend','Changes in the kernel counters during this period.');self.suspend_group=suspend
         r,self.suspend_ok=action('Successful suspend cycles',value='—');suspend.add(r)
         r,self.suspend_fail=action('Failed suspend attempts',value='—');suspend.add(r);details.append(suspend)
@@ -335,6 +337,14 @@ class Window(Adw.ApplicationWindow):
         self.coverage.set_text(f"Net battery energy estimate · {d['covered_hours']:.2f} hours of valid data")
         self.suspend_ok.set_text(fmt(d.get('suspend_ok'),'',0));self.suspend_fail.set_text(fmt(d.get('suspend_fail'),'',0))
         if history_changed:
+            for row in self.app_impact_rows:self.app_impact_group.remove(row)
+            self.app_impact_rows=[]
+            for app in d.get('app_impact',[]):
+                detail=f"{app['cpu_seconds']:.1f} s CPU · {app['battery_cpu_seconds']:.1f} s on battery · {app['core_pct']:.1f}% of one core"
+                row,_=action(app['name'],detail,app['impact']);self.app_impact_group.add(row);self.app_impact_rows.append(row)
+            if not self.app_impact_rows:
+                row,_=action('Waiting for app CPU counter samples' if not d.get('app_coverage') else 'No recorded app CPU activity',value='—')
+                self.app_impact_group.add(row);self.app_impact_rows.append(row)
             for r in self.wake_rows:self.wakes.remove(r)
             self.wake_rows=[]
             for name,count in d['wakes'] or [('No wakeup history',0)]:

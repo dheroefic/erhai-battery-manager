@@ -43,3 +43,7 @@ WHERE ts >= unixepoch('now','-1 day')
 ORDER BY ts;
 ```
 For recovery, stopping the new collector and restoring the old installed script will resume legacy logging. Existing original JSONL and SQLite history are retained separately; do not delete either until reviewed.
+
+
+### App energy impact (CPU proxy)
+The existing one-minute timer reads bounded cgroup-v2 `cpu.stat` counters for at most 64 direct desktop app scopes/services. No additional daemon, process-list scan, command line collection, GPU attribution, wake-on-suspend or extra polling. Only app identifiers and counter deltas are saved locally. A single baseline row lives in the existing SQLite transaction; old samples remain unchanged. Newly started/exited apps, unavailable counters, counter resets, suspend and timing gaps are not extrapolated. CPU seconds are not Wh; the dashboard shows total CPU seconds, seconds from intervals with both endpoints unplugged, and mean utilization relative to one core over observed intervals. Low < 1 CPU-second/min, Medium 1–<6 CPU-seconds/min, High ≥ 6 CPU-seconds/min; these thresholds are heuristic, not physical battery energy. Direct desktop app scope names may differ from user-facing labels. Coverage is partial and excludes GPU/display/other hardware energy.
