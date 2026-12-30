@@ -13,7 +13,9 @@ try:
     DesktopAppInfo=GioUnix.DesktopAppInfo
 except (ImportError,ValueError):
     DesktopAppInfo=Gio.DesktopAppInfo
-from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, runtime_estimate
+from model import live, history, mock, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, runtime_estimate
+from charge_control import apply_local, UPSTREAM_DEFAULTS
+from temperature_alarm import load as load_alarm, save as save_alarm, notify as notify_alarm
 
 def label(text='', cls=None, wrap=False):
     l=Gtk.Label(label=text,xalign=0,wrap=wrap)
@@ -130,9 +132,9 @@ def action(title,sub=None,value=None):
 class Window(Adw.ApplicationWindow):
     def __init__(self,app,smoke=False):
         super().__init__(application=app,title='Erhai Battery Manager',default_width=1040,default_height=760)
-        self.smoke=smoke;self.busy=False;self.closed=False;self.hours=24;self.initial=True
+        self.smoke=smoke;self.busy=False;self.closed=False;self.hours=24
         self.history_cache=None;self.history_updated=0;self.history_hours=None
-        self.apps_busy=False;self.apps_key=None;self.apps_updated=0;self.app_day=datetime.date.today();self.apps_icons={};self.apps_pending=False
+        self.apps_busy=False;self.apps_key=None;self.apps_updated=0;self.app_day=datetime.date.today();self.apps_icons={};self.apps_pending=False;self.apps_signature=None
         self.pref_path=Path.home()/'.config/erhai-power-manager/ui.json'
         try: self.refresh_interval=int(json.loads(self.pref_path.read_text()).get('refresh_seconds',5))
         except (OSError,ValueError,TypeError):self.refresh_interval=5
@@ -240,14 +242,36 @@ class Window(Adw.ApplicationWindow):
             ('voltage','Pack voltage & temperature limits',None),('bypass','Bypass & watchdog',None),('service','Settings service',None)]:
             r,l=action(title,sub,'—');self.livegroup.add(r);self.param_labels[key]=l;self.param_rows[key]=r
         protection.append(self.livegroup)
-        pg=group('Charge settings','Preview only; use existing charging-limits service after kernel validation.')
-        self.cap=Gtk.SpinButton.new_with_range(50,90,1);self.cap.set_value(90)
-        self.rate=Gtk.SpinButton.new_with_range(500,3000,100);self.rate.set_value(3000)
-        for title,sub,control in [('Maximum battery (%)','Limit charge to preserve battery life',self.cap),('Fixed PD max rate (mA)','Not the PPS adapter rating',self.rate)]:
-            row=Adw.ActionRow(title=title,subtitle=sub);control.set_valign(Gtk.Align.CENTER);row.add_suffix(control);pg.add(row)
+        pg=group('Charge settings','Only supported kernel controls are shown. Administrator approval is requested when required.')
+        self.cap=Gtk.SpinButton.new_with_range(50,90,1);self.cap.set_value(UPSTREAM_DEFAULTS[0])
+        self.rate_values=[500,1000,1500,2000,2500,3000]
+        self.rate=Gtk.DropDown.new_from_strings([f'{value/1000:g} A' for value in self.rate_values]);self.rate.set_selected(self.rate_values.index(UPSTREAM_DEFAULTS[1]))
+        self.charge_busy=False;self.charge_info={};self.charge_dirty=False;self.charge_syncing=False
+        self.cap_row=Adw.ActionRow(title='Maximum battery (%)',subtitle='Limit charge to preserve battery life')
+        self.rate_row=Adw.ActionRow(title='Fixed PD max rate',subtitle='Effective at the next PD negotiation')
+        for row,control in [(self.cap_row,self.cap),(self.rate_row,self.rate)]:
+            control.set_valign(Gtk.Align.CENTER);row.add_suffix(control);pg.add(row)
+        self.cap.connect('value-changed',self.charge_edited);self.rate.connect('notify::selected',self.charge_edited)
         protection.append(pg);self.settings_group=pg
-        b=Gtk.Button(label='Preview configuration');b.add_css_class('suggested-action');b.set_halign(Gtk.Align.START);b.connect('clicked',self.preview);protection.append(b);self.preview_button=b
-        self.config=label('Apply unavailable until unified kernel policy is validated.','dim-label',True);protection.append(self.config)
+        buttons=Gtk.Box(spacing=8);buttons.set_halign(Gtk.Align.START)
+        b=Gtk.Button(label='Apply');b.add_css_class('suggested-action');b.connect('clicked',self.apply_charge);buttons.append(b);self.preview_button=b
+        self.reset_button=Gtk.Button(label='Reset to upstream defaults');self.reset_button.set_tooltip_text('TheMojoMan: 80% / 2000 mA. Apply to confirm.');self.reset_button.connect('clicked',self.reset_charge);buttons.append(self.reset_button)
+        self.charge_buttons=buttons;protection.append(buttons)
+        self.charge_notice=label('Checking kernel capabilities…','dim-label',True);protection.append(self.charge_notice)
+        self.config=label('','dim-label',True);protection.append(self.config)
+        self.alarm_group=group('Temperature alarms','Desktop warnings only. Checked once per telemetry sample while awake, without changing kernel protection.')
+        alarm=load_alarm();self.alarm_settings=alarm;self.alarm_test_busy=False;self.alarm_enable=Gtk.Switch(active=alarm['enabled']);self.alarm_enable.set_valign(Gtk.Align.CENTER)
+        enable_row=Adw.ActionRow(title='Temperature notifications');enable_row.add_suffix(self.alarm_enable);self.alarm_group.add(enable_row)
+        self.alarm_low=Gtk.SpinButton.new_with_range(-5,15,1);self.alarm_low.set_value(alarm['low'])
+        self.alarm_high=Gtk.SpinButton.new_with_range(35,45,1);self.alarm_high.set_value(alarm['high'])
+        for title,widget in [('Low temperature (°C)',self.alarm_low),('High temperature (°C)',self.alarm_high)]:
+            row=Adw.ActionRow(title=title);widget.set_valign(Gtk.Align.CENTER);row.add_suffix(widget);self.alarm_group.add(row)
+        alarm_buttons=Gtk.Box(spacing=8);alarm_buttons.set_halign(Gtk.Align.START)
+        save_button=Gtk.Button(label='Save alarms');save_button.add_css_class('suggested-action');save_button.connect('clicked',self.save_alarms);alarm_buttons.append(save_button)
+        for kind in ('low','high'):
+            test=Gtk.Button(label='Test '+kind);test.connect('clicked',self.test_alarm,kind);alarm_buttons.append(test)
+        self.alarm_buttons=alarm_buttons;self.alarm_notice=label('','dim-label',True)
+        protection.append(self.alarm_group);protection.append(alarm_buttons);protection.append(self.alarm_notice)
         self.connect('close-request',self.on_close)
         Adw.StyleManager.get_default().connect('notify::dark',self.theme_changed)
         nav.select_row(nav.get_row_at_index(0));self.select_page(nav,nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
@@ -310,7 +334,7 @@ class Window(Adw.ApplicationWindow):
                     for old_row in rows:group.remove(old_row)
                     rows.clear()
             if previous=='apps' and hasattr(self,'apps_list'):
-                self.apps_list.remove_all();self.apps_key=None
+                self.apps_list.remove_all();self.apps_key=None;self.apps_signature=None;self.apps_icons.clear()
 
         for key,nav_row in self.nav_rows.items():
             if key==row.key:nav_row.add_css_class('active-tab')
@@ -358,7 +382,7 @@ class Window(Adw.ApplicationWindow):
             result=(info.get_display_name() or name,info.get_icon())
         else:
             result=(name,Gio.ThemedIcon.new('application-x-executable-symbolic'))
-        if len(self.apps_icons)<128:self.apps_icons[raw]=result
+        if len(self.apps_icons)<64:self.apps_icons[raw]=result
         return result
     def refresh_apps(self,force=False):
         if self.closed or self.stack.get_visible_child_name()!='apps':return
@@ -388,7 +412,6 @@ class Window(Adw.ApplicationWindow):
         self.apps_key=key;self.apps_updated=time.monotonic()
         today=datetime.date.today()
         self.apps_date.set_text(('Today, ' if key[0]==today else '')+key[0].strftime('%d %B %Y'))
-        self.apps_list.remove_all()
         def duration(sec):
             if sec<60:return f'{sec:.1f} s'
             if sec<3600:return f'{sec/60:.1f} min'
@@ -396,6 +419,11 @@ class Window(Adw.ApplicationWindow):
         rows=result['apps']
         self.apps_coverage.set_text(f"{len(rows)} apps · {duration(result['total_cpu'])} CPU time" if result['coverage'] else 'No comparable samples yet.')
         self.apps_coverage.set_tooltip_text(f"{duration(result['coverage'])} of sampled intervals. CPU time can exceed wall time on multiple cores.")
+        signature=(key,len(rows),tuple((a['name'],a['cpu_seconds'],a['share']) for a in rows[:64]))
+        if signature==self.apps_signature:
+            if pending:self.refresh_apps(force=True)
+            return False
+        self.apps_signature=signature;self.apps_list.remove_all()
         for app in rows[:64]:
             title,gicon=self.display_app(app['name'])
             r=Adw.ActionRow(title=GLib.markup_escape_text(title),subtitle=f"{duration(app['cpu_seconds'])} CPU time")
@@ -438,9 +466,71 @@ class Window(Adw.ApplicationWindow):
         self.hours=hours
         self.range_sel.set_selected(index);self.act_range.set_selected(index)
         self.refresh(force=True)
-    def preview(self,*_):
-        try:self.config.set_text(draft(self.cap.get_value_as_int(),self.rate.get_value_as_int())+'\nDraft only — existing service remains unchanged.')
-        except ValueError as e:self.config.set_text(str(e))
+    def save_alarms(self,*_):
+        if self.smoke:return
+        try:
+            config={'enabled':self.alarm_enable.get_active(),'low':self.alarm_low.get_value_as_int(),'high':self.alarm_high.get_value_as_int()}
+            save_alarm(config);self.alarm_settings=config
+            self.alarm_notice.set_text('Saved. Uses the existing telemetry timer; no administrator access needed.')
+        except (OSError,ValueError) as e:self.alarm_notice.set_text(str(e))
+    def test_alarm(self,_button,kind):
+        if self.smoke or self.alarm_test_busy:return
+        self.alarm_test_busy=True
+        threshold=(self.alarm_low if kind=='low' else self.alarm_high).get_value_as_int()
+        def worker():
+            try:notify_alarm(kind,threshold,threshold,True);msg='Test notification sent. No charging or protection settings changed.'
+            except Exception as e:msg=str(e)
+            GLib.idle_add(self.alarm_test_finished,msg)
+        threading.Thread(target=worker,daemon=True).start()
+    def alarm_test_finished(self,msg):
+        self.alarm_test_busy=False
+        if not self.closed:self.alarm_notice.set_text(msg)
+        return False
+    def charge_edited(self,*_):
+        if not self.charge_syncing:
+            self.charge_dirty=True;self.config.set_text('')
+    def reset_charge(self,*_):
+        if self.charge_busy or self.charge_info.get('kind') not in ('erhai','unified'):return
+        self.cap.set_value(UPSTREAM_DEFAULTS[0]);self.set_rate_value(UPSTREAM_DEFAULTS[1])
+        self.charge_dirty=True;self.config.set_text('Upstream defaults selected. Press Apply to save.')
+    def apply_charge(self,*_):
+        if self.charge_busy or not self.charge_info.get('available') or self.smoke:return
+        self.charge_busy=True;self.preview_button.set_sensitive(False);self.reset_button.set_sensitive(False)
+        self.cap.set_sensitive(False);self.rate.set_sensitive(False)
+        self.config.set_text('Waiting for administrator approval…' if self.charge_info.get('auth') else 'Applying kernel settings…')
+        cap=self.cap.get_value_as_int();rate=self.rate_values[self.rate.get_selected()];info=dict(self.charge_info)
+        def worker():
+            try:result=apply_local(cap,rate,info);GLib.idle_add(self.charge_applied,result,True)
+            except Exception as e:GLib.idle_add(self.charge_applied,str(e),False)
+        threading.Thread(target=worker,daemon=True).start()
+    def charge_applied(self,message,success):
+        self.charge_busy=False
+        if self.closed:return False
+        self.config.set_text(message)
+        if success:self.charge_dirty=False
+        self.refresh(force=True);return False
+    def set_rate_value(self,value):
+        if value not in self.rate_values:
+            self.rate_values=sorted(set(self.rate_values+[value]))
+            self.rate.set_model(Gtk.StringList.new([f'{v/1000:g} A' for v in self.rate_values]))
+        self.rate.set_selected(self.rate_values.index(value))
+    def update_charge_controls(self,s):
+        info=s.get('charge_control',{});self.charge_info=info
+        kind=info.get('kind','none');vendor=kind in ('erhai','unified');supported=kind!='none'
+        self.settings_group.set_visible(supported);self.charge_buttons.set_visible(supported)
+        self.charge_notice.set_visible(supported or s.get('erhai',False));self.config.set_visible(supported)
+        self.rate_row.set_visible(vendor);self.reset_button.set_visible(vendor)
+        self.preview_button.set_sensitive(bool(info.get('available')) and not self.charge_busy)
+        self.reset_button.set_sensitive(not self.charge_busy)
+        self.cap.set_sensitive(not self.charge_busy);self.rate.set_sensitive(not self.charge_busy)
+        persistence='Saved through the existing boot service.' if info.get('persist') else 'Runtime setting; persistence depends on the system.'
+        self.charge_notice.set_text((info.get('reason') or 'Charging controls unavailable.')+(' '+persistence if supported else ''))
+        if not self.charge_dirty and not self.charge_busy:
+            self.charge_syncing=True
+            try:
+                if info.get('cap') is not None:self.cap.set_value(max(50,min(90,info['cap'])))
+                if vendor and info.get('rate') is not None and 500<=info['rate']<=3000:self.set_rate_value(info['rate'])
+            finally:self.charge_syncing=False
     def refresh(self,force=False):
         if self.closed:return False
         if self.stack.get_visible_child_name()=='apps':
@@ -452,7 +542,7 @@ class Window(Adw.ApplicationWindow):
         cache=self.history_cache
         def worker():
             try:
-                b,g,s,d=mock() if self.smoke else (*live(),history(DEFAULT,hours) if need_history else cache)
+                b,g,s,d=mock() if self.smoke else (*live(),history(DEFAULT,hours,include_app_impact=False) if need_history else cache)
                 if need_history and not self.smoke:d['fastcharge_obs']=last_fastcharge_observation() if b.get('capabilities',{}).get('erhai') else None
                 GLib.idle_add(self.update,b,g,s,d,hours,need_history)
             except Exception as e: GLib.idle_add(self.fail,str(e))
@@ -475,14 +565,13 @@ class Window(Adw.ApplicationWindow):
         self.suspend_group.set_visible(c.get('suspend_stats',False))
         self.state_rows['cooling'].set_visible(c.get('cpu_cooling',False))
         self.state_rows['cap'].set_visible(c.get('cpu_caps',False))
-        show_protection=native_erhai or c.get('charge_limit',False)
+        show_protection=native_erhai or c.get('charge_limit',False) or c.get('temperature',False)
         if not show_protection and self.stack.get_visible_child_name()=='protection':
             self.nav.select_row(self.nav_rows['overview'])
         self.nav_rows['protection'].set_visible(show_protection)
         for k,r in self.param_rows.items():r.set_visible(native_erhai or k=='cap' and c.get('charge_limit',False))
-        self.settings_group.set_visible(native_erhai)
-        self.preview_button.set_visible(native_erhai)
-        self.config.set_visible(native_erhai)
+        self.update_charge_controls(s)
+        for widget in (self.alarm_group,self.alarm_buttons,self.alarm_notice):widget.set_visible(c.get('temperature',False))
         self.state_rows['bypass'].set_visible(native_erhai)
         self.state_rows['thermal'].set_visible(native_erhai and s.get('thermal_inhibit') is not None)
     def update(self,b,g,s,d,hours,history_changed):
@@ -598,10 +687,6 @@ class Window(Adw.ApplicationWindow):
             'bypass':f"{'On' if s.get('bypass') else 'Off'} · {fmt(s.get('stall'),'',0)} polls",
             'service':'Existing service found' if s.get('service_present') else 'Not reported'
         }.items():self.param_labels[k].set_text(value)
-        if self.initial:
-            if s.get('wanted_cap') is not None and 50<=s['wanted_cap']<=90:self.cap.set_value(s['wanted_cap'])
-            if s.get('fixed_pd_a') is not None and .5<=s['fixed_pd_a']<=3:self.rate.set_value(s['fixed_pd_a']*1000)
-            self.initial=False
         return False
 
 class App(Adw.Application):

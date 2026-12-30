@@ -7,6 +7,7 @@ import sys
 if not (Path(__file__).resolve().parent/'battery_source.py').is_file():
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from battery_source import sample_battery
+from charge_control import capability as charge_capability
 DEFAULT = Path.home()/'.local/state/erhai-telemetry'
 
 def read(p):
@@ -31,9 +32,16 @@ def settings(root=Path('/')):
         match=re.search(r'echo\s+(\d+)\s+>\s+/sys/module/[^;\s]+/parameters/'+re.escape(name)+r'(?:[;\s\x27]|$)',unit)
         return int(match.group(1)) if match else None
     cap=num(glink/'max_soc')
-    wanted=int(saved.group(1)) if bypass and saved and cap==100 else bootsetting('max_soc')
-    return {'cap':cap,'wanted_cap':wanted,'boot_cap':bootsetting('max_soc'),
-            'fixed_pd_a':num(pps/'pps_pd9v_icl_ma',1000),'boot_fixed_pd_ma':bootsetting('pps_pd9v_icl_ma'),
+    boot_cap,boot_rate=bootsetting('max_soc'),bootsetting('pps_pd9v_icl_ma')
+    if (glink/'thermal_inhibit').exists() and 'charge_limits.py apply' in unit:
+        cfg=read(root/'etc/erhai/charging-limits.conf') or ''
+        cm=re.search(r'^ERHAI_MAX_SOC=(\d+)$',cfg,re.M)
+        rm=re.search(r'^ERHAI_PD9V_ICL_MA=(\d+)$',cfg,re.M)
+        if cm and 50<=int(cm[1])<=90:boot_cap=int(cm[1])
+        if rm and 500<=int(rm[1])<=3000 and int(rm[1])%100==0:boot_rate=int(rm[1])
+    wanted=int(saved.group(1)) if bypass and saved and cap==100 else boot_cap
+    return {'cap':cap,'wanted_cap':wanted,'boot_cap':boot_cap,
+            'fixed_pd_a':num(pps/'pps_pd9v_icl_ma',1000),'boot_fixed_pd_ma':boot_rate,
             'pps_max_a':num(pps/'pps_max_curr_ma',1000),'pps_target_a':num(pps/'pps_target_curr_ma',1000),
             'buck_icl_a':num(pps/'pps_iclim_ma',1000),'pps_stop_soc':num(pps/'pps_soc_stop'),
             'max_v':num(pps/'pps_vbat_max_mv',1000),'max_temp':num(pps/'pps_temp_max_c'),
@@ -108,6 +116,7 @@ def live(root=Path('/')):
     except (ValueError,TypeError): guard={}
     s=settings(root)
     s['erhai']=b['capabilities']['erhai']
+    s['charge_control']=charge_capability(root)
     if not s['erhai']:
         s['cap']=b.get('charge_limit_pct');s['wanted_cap']=b.get('charge_limit_pct');s['bypass']=None
     return b,guard,s
@@ -141,7 +150,7 @@ def _history_rows(path, cutoff, now):
         except (OSError,ValueError): continue
     yield from sorted(rows,key=lambda x:x["ts"])
 
-def history(path=DEFAULT,hours=24,now=None):
+def history(path=DEFAULT,hours=24,now=None,include_app_impact=True):
     now=time.time() if now is None else now
     cutoff=now-hours*3600
     rows=[]
@@ -169,7 +178,7 @@ def history(path=DEFAULT,hours=24,now=None):
             except (KeyError,TypeError,ValueError):pass
         previous=r
         impact=r.get("app_cpu_delta")
-        if isinstance(impact,dict):
+        if include_app_impact and isinstance(impact,dict):
             secs=impact.get("seconds")
             cpus=impact.get("cpu_usec")
             if isinstance(secs,(int,float)) and 0<secs<=180 and r["ts"]-secs>=cutoff and isinstance(cpus,dict):

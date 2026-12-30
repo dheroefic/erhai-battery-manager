@@ -3,7 +3,7 @@
 set -eu
 umask 022
 cd "$(dirname "$0")"
-version="${1:-0.5.5}"
+version="${1:-0.6.0}"
 architecture="${2:-all}"
 if [ "$#" -gt 2 ]; then echo "Usage: $0 [version] [all|arm64|amd64]" >&2; exit 2; fi
 case "$architecture" in all|arm64|amd64) ;; *) echo "Unsupported package architecture: $architecture" >&2; exit 2;; esac
@@ -19,9 +19,10 @@ app="$stage/usr/lib/$pkg"
 install -d "$stage/DEBIAN" "$stage/usr/bin" "$app/ui" "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/scalable/apps" "$stage/usr/lib/systemd/user" "$stage/usr/share/doc/$pkg"
 install -m 0755 ui/power_manager.py "$app/ui/"
 install -m 0644 ui/model.py "$app/ui/"
-install -m 0755 telemetry.py "$app/"
-install -m 0644 battery_source.py "$app/"
-install -m 0644 battery_source.py "$app/ui/"
+install -m 0755 telemetry.py charge_control.py "$app/"
+install -m 0644 charge_control.py "$app/ui/"
+install -m 0644 battery_source.py temperature_alarm.py "$app/"
+install -m 0644 battery_source.py temperature_alarm.py "$app/ui/"
 install -m 0644 ui/assets/io.erhai.PowerManager.svg "$stage/usr/share/icons/hicolor/scalable/apps/io.erhai.PowerManager.svg"
 install -m 0644 systemd/erhai-telemetry.timer "$stage/usr/lib/systemd/user/"
 sed 's|^ExecStart=.*|ExecStart=/usr/lib/erhai-battery-manager/telemetry.py sample|' systemd/erhai-telemetry.service > "$stage/usr/lib/systemd/user/erhai-telemetry.service"
@@ -44,9 +45,9 @@ DESKTOP
 install -m 0644 TELEMETRY.md "$stage/usr/share/doc/$pkg/"
 cat > "$stage/usr/share/doc/$pkg/README.Debian" <<'DOC'
 Erhai Battery Manager for GNOME/Linux.
-Only the native app and read-only telemetry collector are packaged. The package
-does not automatically enable a timer, install a kernel, change charge policy,
-or install the experimental thermal enforcement / protection settings API.
+The native app, read-only telemetry collector and explicit authenticated charge
+settings helper are packaged. No automatic charging writes, service changes,
+kernel installs, or experimental thermal enforcement are performed on installation.
 Enable the existing user timer from a normal desktop session:
   systemctl --user daemon-reload
   systemctl --user enable --now erhai-telemetry.timer
@@ -67,10 +68,12 @@ Priority: optional
 Architecture: $architecture
 Maintainer: Erhai local build <local@example.invalid>
 Installed-Size: $size
+Recommends: pkexec, libnotify-bin
 Depends: python3 (>= 3.10), python3-gi, python3-cairo, gir1.2-gtk-4.0 (>= 4.10), gir1.2-adw-1 (>= 1.4), systemd
 Description: Erhai battery and power monitor for GNOME
  Native read-only battery history, wake sources, sleep estimates and
- charging protocol observations. Optional hardware controls are excluded.
+ charging protocol observations and capability-checked charge limits.
+ Administrator authentication is requested only for explicit settings changes.
 CONTROL
 # Package metadata check, never installs.
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$stage/usr/share/applications/io.erhai.PowerManager.desktop"; fi

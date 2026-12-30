@@ -13,6 +13,7 @@ import subprocess
 import time
 from collections import Counter
 from battery_source import sample_battery
+from temperature_alarm import evaluate as evaluate_temperature_alarm
 
 DEFAULT = Path.home() / ".local/state/erhai-telemetry"
 WAKE_KEYS = ("event_count", "wakeup_count", "active_count", "total_time_ms", "prevent_suspend_time_ms")
@@ -505,7 +506,13 @@ def main():
     r=s.add_parser("summary"); r.add_argument("--hours",type=float,default=24)
     s.add_parser("migrate",help="import retained JSONL once old timer/service are stopped")
     args=p.parse_args()
-    if args.command=="sample": collect(args.data_dir,args.root,not args.no_journal and args.root==Path("/"))
+    if args.command=="sample":
+        row=collect(args.data_dir,args.root,not args.no_journal and args.root==Path("/"))
+        if args.root==Path("/") and args.data_dir==DEFAULT:
+            # Alarm failure must never prevent the battery sample from being saved.
+            try:evaluate_temperature_alarm(row,args.data_dir)
+            except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:
+                print(f'Temperature alarm unavailable: {exc}',file=__import__('sys').stderr)
     elif args.command=="migrate": print(json.dumps(migrate(args.data_dir),indent=2))
     elif args.hours>0: print(json.dumps(summary(args.data_dir,args.hours),indent=2))
     else: p.error("--hours must be positive")
