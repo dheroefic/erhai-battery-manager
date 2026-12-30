@@ -22,6 +22,17 @@ class ModelTests(unittest.TestCase):
                 c.execute('INSERT INTO samples VALUES (?,?)',(row['ts'],json.dumps(row)))
             (p/'2026-12-30.jsonl').write_text(json.dumps(row)+'\n')
             self.assertEqual(len(history(p,24,now)['rows']),1)
+    def test_history_retains_only_chart_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d);now=time.time()
+            row={"ts":now-60,"battery":{"pct":50,"temp_c":32,"w":-2,"online":0,"unneeded":123},"policy":{"bypass_requested":True},"policy_changes":["bypass_requested"],"interval":{"valid":True,"seconds":60,"estimated_wh":-0.05},"unused":["big metadata"]*1000}
+            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+                c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
+                c.execute("INSERT INTO samples VALUES (?,?)",(row["ts"],json.dumps(row)))
+            h=history(p,24,now)
+            self.assertEqual(h["rows"],[{"ts":row["ts"],"battery":{"pct":50,"temp_c":32,"w":-2,"online":0}}])
+            self.assertEqual(h["discharge_wh"],0.05)
+            self.assertTrue(h["latest_policy"]["bypass_requested"])
     def test_protocol_not_inferred_from_advertised_pps(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);u=p/'sys/class/power_supply/ucsi-source-psy-test';u.mkdir(parents=True)

@@ -1,6 +1,6 @@
 """Read-only native dashboard data; no hardware writes or subprocesses."""
 import datetime as dt, json, math, re, time, sqlite3, subprocess
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from contextlib import closing
 import sys
@@ -112,40 +112,45 @@ def live(root=Path('/')):
         s['cap']=b.get('charge_limit_pct');s['wanted_cap']=b.get('charge_limit_pct');s['bypass']=None
     return b,guard,s
 
+def _history_rows(path, cutoff, now):
+    """Stream ordered SQLite payloads; legacy JSONL keeps sorted dedup semantics."""
+    db=path/"telemetry.sqlite3"
+    if db.is_file():
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as con:
+                con.execute("PRAGMA cache_size=-512")
+                for (payload,) in con.execute("SELECT payload FROM samples WHERE ts BETWEEN ? AND ? ORDER BY ts",(cutoff,now)):
+                    try:
+                        r=json.loads(payload)
+                        if isinstance(r,dict) and isinstance(r.get("battery"),dict): yield r
+                    except (ValueError,TypeError): pass
+        except sqlite3.Error:
+            raise RuntimeError("SQLite history temporarily unavailable; retrying")
+        return
+    seen=set(); rows=[]
+    for f in sorted(path.glob("*.jsonl")):
+        try:
+            date=dt.date.fromisoformat(f.name[:10])
+            if date<dt.datetime.fromtimestamp(cutoff,dt.timezone.utc).date(): continue
+            with f.open() as fh:
+                for line in fh:
+                    try:
+                        r=json.loads(line)
+                        if cutoff<=float(r["ts"])<=now and isinstance(r.get("battery"),dict) and r["ts"] not in seen: rows.append(r);seen.add(r["ts"])
+                    except (ValueError,TypeError,KeyError): pass
+        except (OSError,ValueError): continue
+    yield from sorted(rows,key=lambda x:x["ts"])
+
 def history(path=DEFAULT,hours=24,now=None):
     now=time.time() if now is None else now
     cutoff=now-hours*3600
     rows=[]
-    db=path/'telemetry.sqlite3'
-    if db.is_file():
-        try:
-            with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as con:
-                for (payload,) in con.execute('SELECT payload FROM samples WHERE ts BETWEEN ? AND ? ORDER BY ts',(cutoff,now)):
-                    try:
-                        r=json.loads(payload)
-                        if isinstance(r.get('battery'),dict): rows.append(r)
-                    except (ValueError,TypeError): pass
-        except sqlite3.Error:
-            # Do not blend JSONL with SQLite, which would double-count history.
-            raise RuntimeError('SQLite history temporarily unavailable; retrying')
-    else:
-        seen=set()
-        for f in sorted(path.glob('*.jsonl')):
-            try:
-                date=dt.date.fromisoformat(f.name[:10])
-                if date<dt.datetime.fromtimestamp(cutoff,dt.timezone.utc).date(): continue
-                with f.open() as fh:
-                    for line in fh:
-                        try:
-                            r=json.loads(line)
-                            if cutoff<=float(r['ts'])<=now and isinstance(r.get('battery'),dict) and r['ts'] not in seen: rows.append(r);seen.add(r['ts'])
-                        except (ValueError,TypeError,KeyError): pass
-            except (OSError,ValueError): continue
-    rows.sort(key=lambda x:x['ts'])
     wakes=Counter(); events=Counter(); charge=discharge=covered=0.0
     suspend_ok=suspend_fail=0; suspend_pairs=0; previous=None
-    sleep_sessions=[]; policy_events=[]; latest_policy=None; policy_ts=None
-    for r in rows:
+    sleep_sessions=deque(maxlen=8); policy_events=deque(maxlen=12); latest_policy=None; policy_ts=None
+    for r in _history_rows(path,cutoff,now):
+        # Plots need only four battery fields; aggregate full payload once, then release it.
+        rows.append({"ts":r["ts"],"battery":{k:r["battery"].get(k) for k in ("pct","temp_c","w","online")}})
         if previous and previous.get('boot') and r.get('boot')==previous.get('boot'):
             ps=previous.get('suspend',{}); ns=r.get('suspend',{})
             if all(isinstance(x.get(k),(int,float)) for x in (ps,ns) for k in ('success','fail')):
@@ -173,7 +178,7 @@ def history(path=DEFAULT,hours=24,now=None):
             for n,d in i.get('wake_delta',{}).items(): wakes[n]+=d.get('wakeup_count',0)
         for e in r.get('journal',{}).get('events',[]):
             if e.get('ts_us',r['ts']*1e6)>=cutoff*1e6:events.update(e.get('codes',[]))
-    return {'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':sleep_sessions[-8:], 'policy_events':policy_events[-12:], 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
+    return {'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
 
 def draft(cap, rate):
     if not isinstance(cap,int) or not 50<=cap<=90: raise ValueError('Charge limit must be 50–90%.')
