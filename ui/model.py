@@ -259,6 +259,21 @@ def runtime_estimate(b, runtime, now=None):
             return {'hours':hours,'rate':rate,'unit':unit,'seconds':seconds,'source':source}
     return None
 
+def preferred_runtime(b, runtime, system_properties=None, now=None):
+    """Use the desktop's UPower estimate for a single system battery when valid."""
+    now=time.time() if now is None else now
+    if b.get('online')!=0:return None
+    p=system_properties or {}
+    seconds=p.get('TimeToEmpty');stamp=p.get('UpdateTime')
+    # DisplayDevice aggregates multiple batteries; our gauge displays one primary
+    # battery, so do not attach a combined estimate to an individual pack.
+    if (b.get('battery_count')==1 and p.get('IsPresent') is True and p.get('PowerSupply') is True
+        and p.get('Type')==2 and p.get('State')==2 and type(seconds) is int and seconds>0
+        and type(stamp) is int and 0<=now-stamp<=300):
+        return {'hours':seconds/3600,'source':'UPower system estimate','kind':'upower','seconds_to_empty':seconds}
+    return runtime_estimate(b,runtime,now)
+
+
 def daily_app_usage(path=DEFAULT, day=None, now=None, on_battery=False):
     """Local calendar-day CPU share of tracked apps; never battery percentage."""
     now=time.time() if now is None else now

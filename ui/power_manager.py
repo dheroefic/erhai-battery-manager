@@ -6,20 +6,32 @@ import cairo
 from pathlib import Path
 import gi
 gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio
+from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Pango
 try:
     gi.require_version('GioUnix','2.0')
     from gi.repository import GioUnix
     DesktopAppInfo=GioUnix.DesktopAppInfo
 except (ImportError,ValueError):
     DesktopAppInfo=Gio.DesktopAppInfo
-from model import live, history, mock, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, runtime_estimate
+from model import live, history, mock, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, preferred_runtime
 from charge_control import apply_local, UPSTREAM_DEFAULTS
 from temperature_alarm import load as load_alarm, save as save_alarm, notify as notify_alarm, message as alarm_message
+
+def upower_display_properties():
+    """One bounded read on the existing refresh worker; no subprocess/timer."""
+    try:
+        bus=Gio.bus_get_sync(Gio.BusType.SYSTEM,None)
+        reply=bus.call_sync('org.freedesktop.UPower','/org/freedesktop/UPower/devices/DisplayDevice',
+            'org.freedesktop.DBus.Properties','GetAll',GLib.Variant('(s)',('org.freedesktop.UPower.Device',)),
+            GLib.VariantType.new('(a{sv})'),Gio.DBusCallFlags.NO_AUTO_START,700,None)
+        return reply.unpack()[0]
+    except (GLib.Error,TypeError,AttributeError):return None
+
 
 def label(text='', cls=None, wrap=False):
     l=Gtk.Label(label=text,xalign=0,wrap=wrap)
     if cls: l.add_css_class(cls)
+    if wrap:l.set_wrap_mode(Pango.WrapMode.WORD_CHAR);l.set_ellipsize(Pango.EllipsizeMode.NONE)
     return l
 
 def info_button(explanation):
@@ -36,7 +48,7 @@ def info_button(explanation):
     return b
 
 def heading_info(title,explanation,cls='title-3'):
-    row=Gtk.Box(spacing=6);title_label=label(title,cls);title_label.set_hexpand(True)
+    row=Gtk.Box(spacing=6);title_label=label(title,cls,True);title_label.set_hexpand(True)
     row.append(title_label);row.append(info_button(explanation));return row
 
 def section(title, subtitle=None):
@@ -134,13 +146,14 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app,title='Erhai Battery Manager',default_width=1040,default_height=760)
         self.smoke=smoke;self.busy=False;self.closed=False;self.hours=24
         self.history_cache=None;self.history_updated=0;self.history_hours=None
+        self.upower_cache=None;self.upower_updated=0;self.upower_battery=None
         self.apps_busy=False;self.apps_key=None;self.apps_updated=0;self.app_day=datetime.date.today();self.apps_icons={};self.apps_pending=False;self.apps_signature=None
         self.pref_path=Path.home()/'.config/erhai-power-manager/ui.json'
         try: self.refresh_interval=int(json.loads(self.pref_path.read_text()).get('refresh_seconds',5))
         except (OSError,ValueError,TypeError):self.refresh_interval=5
         if self.refresh_interval not in (2,5,10,30):self.refresh_interval=5
         self.timer_id=None
-        self.stack=Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack=Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE)
         self.pages={}
         sidebar=Adw.ToolbarView()
         sideheader=Adw.HeaderBar();sideheader.set_title_widget(Adw.WindowTitle(title='Battery Manager'))
@@ -184,10 +197,12 @@ class Window(Adw.ApplicationWindow):
         self.progress=Gtk.ProgressBar();self.progress.add_css_class('battery-progress');hero.append(self.progress)
         self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
         # Two uncluttered metric tiles.
-        self.cards={};self.metric_cards={}
+        self.cards={};self.metric_cards={};self.metric_titles={}
         grid=Gtk.Grid(column_spacing=14,row_spacing=14,column_homogeneous=True)
         for i,(key,text,ic) in enumerate([('temp','Battery temperature','weather-clear-symbolic'),('w','Net battery power','power-profile-balanced-symbolic')]):
-            c=card(8);top=Gtk.Box(spacing=9);top.append(icon(ic));top.append(label(text,'dim-label',True));c.append(top)
+            c=card(8);c.set_hexpand(True);top=Gtk.Box(spacing=9);top.append(icon(ic))
+            title=label(text,'dim-label',True);title.set_hexpand(True);title.set_valign(Gtk.Align.CENTER)
+            title.set_margin_top(2);title.set_margin_bottom(2);self.metric_titles[key]=title;top.append(title);c.append(top)
             value=label('—','metric-value');c.append(value);grid.attach(c,i,0,1,1);self.cards[key]=value;self.metric_cards[key]=c
         overview.append(grid)
         history_head=Gtk.Box(spacing=12);name=label('History','title-3');name.set_hexpand(True);history_head.append(name);history_head.append(info_button('Green shading means the charger was connected at both sampled endpoints. Gaps indicate missing data.'))
@@ -234,6 +249,16 @@ class Window(Adw.ApplicationWindow):
         self.wakes=group('Wake sources','Recorded kernel wake events; not per-app energy or guaranteed system resumes.');details.append(self.wakes)
         self.wake_rows=[]
         self.events=group('Charging and suspend log events','Event counts from the sampled kernel journal. Not every event is an error.');details.append(self.events);self.event_rows=[]
+        self.protection_box=protection;self.protection_built=False;self.protection_live=None
+        self.connect('close-request',self.on_close)
+        Adw.StyleManager.get_default().connect('notify::dark',self.theme_changed)
+        nav.select_row(nav.get_row_at_index(0));self.select_page(nav,nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
+        if smoke:
+            self.smoke_deadline=time.monotonic()+8
+            GLib.timeout_add_seconds(2,self.begin_smoke,app)
+    def build_protection_page(self):
+        if self.protection_built:return
+        self.protection_built=True;protection=self.protection_box
         # Protection page: native preference rows, no active writes.
         self.livegroup=group('Current charging policy','Live and configured values are shown separately.')
         self.param_labels={};self.param_rows={}
@@ -272,32 +297,31 @@ class Window(Adw.ApplicationWindow):
             test=Gtk.Button(label='Test '+kind);test.connect('clicked',self.test_alarm,kind);alarm_buttons.append(test)
         self.alarm_buttons=alarm_buttons;self.alarm_notice=label('','dim-label',True)
         protection.append(self.alarm_group);protection.append(alarm_buttons);protection.append(self.alarm_notice)
-        self.connect('close-request',self.on_close)
-        Adw.StyleManager.get_default().connect('notify::dark',self.theme_changed)
-        nav.select_row(nav.get_row_at_index(0));self.select_page(nav,nav.get_row_at_index(0));self.refresh(force=True);self.timer_id=GLib.timeout_add_seconds(self.refresh_interval,self.refresh)
-        if smoke:
-            self.nav.select_row(self.nav_rows['apps'])
-            self.smoke_deadline=time.monotonic()+6
-            GLib.timeout_add_seconds(2,self.finish_smoke,app)
+    def begin_smoke(self,app):
+        self.nav.select_row(self.nav_rows['apps']);self.nav_rows['apps'].grab_focus();self.select_page(self.nav,self.nav_rows['apps'])
+        GLib.timeout_add_seconds(1,self.finish_smoke,app);return False
     def finish_smoke(self,app):
         active=[key for key,row in self.nav_rows.items() if row.has_css_class('active-tab')]
         if self.stack.get_visible_child_name()!='apps' or active!=['apps'] or self.apps_list.get_row_at_index(1) is None:
-            if self.apps_busy and time.monotonic()<self.smoke_deadline:return True
-            print('Apps view smoke assertion failed',file=sys.stderr);app.quit();return False
+            if time.monotonic()<self.smoke_deadline:
+                if self.stack.get_visible_child_name()!='apps':
+                    self.nav.select_row(self.nav_rows['apps']);self.nav_rows['apps'].grab_focus();self.select_page(self.nav,self.nav_rows['apps'])
+                return True
+            print('Apps view smoke assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         if 'remaining' not in self.runtime_label.get_text():
-            print('Runtime estimate smoke assertion failed',file=sys.stderr);app.quit();return False
+            print('Runtime estimate smoke assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         # Inactive help stays unallocated; active help creates its popover on demand.
         if not isinstance(self.sleep.get_header_suffix(),Gtk.MenuButton) or self.sleep.get_header_suffix().get_popover() is not None:
-            print('Lazy info allocation assertion failed',file=sys.stderr);app.quit();return False
+            print('Lazy info allocation assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         self.apps_help.popup()
         if self.apps_help.get_popover() is None:
-            print('Touch info popover assertion failed',file=sys.stderr);app.quit();return False
+            print('Touch info popover assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         self.apps_help.popdown()
         # Render a compact texture directly and check the Cairo → GDK path.
         graph=Plot('pct',(0,100),'%',(.2,.75,.49),compact=True)
         graph.update({'rows':[{'ts':1,'battery':{'pct':74,'online':0}}],'start':0,'end':2})
         if not isinstance(graph.get_paintable(),Gdk.MemoryTexture):
-            print('Direct plot texture assertion failed',file=sys.stderr);app.quit();return False
+            print('Direct plot texture assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         graph.release()
         # Test what is actually painted, not just the selection flag. Simulate
         # the non-selected row retaining pointer hover after a touch.
@@ -316,15 +340,18 @@ class Window(Adw.ApplicationWindow):
             inactive_alpha=painted_alpha(inactive);active_alpha=painted_alpha(active_row)
             print(f'Row hover CSS test: inactive alpha={inactive_alpha}; active alpha={active_alpha}')
             if inactive_alpha!=0 or active_alpha==0:
-                print('Sidebar background rendering assertion failed',file=sys.stderr);app.quit();return False
+                print('Sidebar background rendering assertion failed',file=sys.stderr);app.smoke_failed=True;app.quit();return False
         except (TypeError,AttributeError,GLib.Error,IndexError) as exc:
-            print('Sidebar pixel smoke unavailable: '+str(exc),file=sys.stderr);app.quit();return False
+            print('Sidebar pixel smoke unavailable: '+str(exc),file=sys.stderr);app.smoke_failed=True;app.quit();return False
         inactive.unset_state_flags(Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.FOCUSED)
         print('Apps view smoke: two rows rendered; exactly one matching active tab; touch info popover present')
         app.quit();return False
     def select_page(self,_,row):
         if not row:return
         previous=self.stack.get_visible_child_name()
+        if row.key=='protection' and not self.protection_built:
+            self.build_protection_page()
+            if self.protection_live:self.update_protection_widgets(*self.protection_live)
         self.stack.set_visible_child_name(row.key)
         if previous!=row.key:
             if previous=='overview' and hasattr(self,'chart'):
@@ -548,13 +575,20 @@ class Window(Adw.ApplicationWindow):
             self.refresh_apps(force=force)
             return True
         if self.busy:return True
-        self.busy=True;hours=self.hours
+        self.busy=True;hours=self.hours;overview_visible=self.stack.get_visible_child_name()=='overview'
         need_history=force or self.history_cache is None or self.history_hours!=hours or time.monotonic()-self.history_updated>=30
         cache=self.history_cache
         def worker():
             try:
                 b,g,s,d=mock() if self.smoke else (*live(),history(DEFAULT,hours,include_app_impact=False) if need_history else cache)
                 if need_history and not self.smoke:d['fastcharge_obs']=last_fastcharge_observation() if b.get('capabilities',{}).get('erhai') else None
+                if not self.smoke and b.get('online')!=0:
+                    self.upower_cache=None;self.upower_updated=0;self.upower_battery=None
+                elif not self.smoke and overview_visible and b.get('battery_count')==1:
+                    stamp=time.monotonic();battery=b.get('battery_name')
+                    if force or battery!=self.upower_battery or stamp-self.upower_updated>=10:
+                        self.upower_cache=upower_display_properties();self.upower_updated=stamp;self.upower_battery=battery
+                    b['system_runtime']=self.upower_cache
                 GLib.idle_add(self.update,b,g,s,d,hours,need_history)
             except Exception as e: GLib.idle_add(self.fail,str(e))
         threading.Thread(target=worker,daemon=True).start()
@@ -580,11 +614,15 @@ class Window(Adw.ApplicationWindow):
         if not show_protection and self.stack.get_visible_child_name()=='protection':
             self.nav.select_row(self.nav_rows['overview'])
         self.nav_rows['protection'].set_visible(show_protection)
+        self.protection_live=(c,s)
+        if self.protection_built:self.update_protection_widgets(c,s)
+        self.state_rows['bypass'].set_visible(native_erhai)
+        self.state_rows['thermal'].set_visible(native_erhai and s.get('thermal_inhibit') is not None)
+    def update_protection_widgets(self,c,s):
+        native_erhai=c.get('erhai',False)
         for k,r in self.param_rows.items():r.set_visible(native_erhai or k=='cap' and c.get('charge_limit',False))
         self.update_charge_controls(s)
         for widget in (self.alarm_group,self.alarm_buttons,self.alarm_notice):widget.set_visible(c.get('temperature',False))
-        self.state_rows['bypass'].set_visible(native_erhai)
-        self.state_rows['thermal'].set_visible(native_erhai and s.get('thermal_inhibit') is not None)
     def update(self,b,g,s,d,hours,history_changed):
         self.busy=False
         if self.closed:return False
@@ -594,14 +632,14 @@ class Window(Adw.ApplicationWindow):
         pct=b.get('pct');self.pct.set_text(fmt(pct,'%',0));self.progress.set_fraction(min(1,max(0,(pct or 0)/100)))
         self.cards['temp'].set_text(fmt(b.get('temp_c'),' °C'));self.cards['w'].set_text(fmt(b.get('w'),' W'))
         self.pill.set_text('Plugged in' if b.get('online')==1 else 'On battery' if b.get('online')==0 else 'Unknown')
-        estimate=runtime_estimate(b,d.get('runtime_discharge'))
+        estimate=preferred_runtime(b,d.get('runtime_discharge'),b.get('system_runtime'))
         if estimate is not None:
-            hours=estimate['hours']
-            minutes=max(0,int(round(hours*4))*15)
-            remaining='>48 h' if hours>48 else '<15 min' if minutes==0 else (f'{minutes//60} h {minutes%60:02d} min' if minutes>=60 else f'{minutes} min')
+            estimate_hours=estimate['hours'];system=estimate.get('kind')=='upower'
+            minutes=int(estimate['seconds_to_empty']/60+.5) if system else max(0,int(round(estimate_hours*4))*15)
+            remaining='>48 h' if estimate_hours>48 else '<1 min' if system and minutes==0 else '<15 min' if minutes==0 else (f'{minutes//60} h {minutes%60:02d} min' if minutes>=60 else f'{minutes} min')
             self.runtime_label.set_text('~ '+remaining+' remaining')
-            self.runtime_label.set_tooltip_text(
-                f"Estimate from {estimate['source']} and {estimate['seconds']/60:.0f} min of recent discharge "
+            self.runtime_label.set_tooltip_text('UPower system estimate (same source as GNOME). Actual runtime changes with workload.' if system else
+                f"Fallback estimate from {estimate['source']} and {estimate['seconds']/60:.0f} min of recent discharge "
                 f"({estimate['rate']:.1f} {estimate['unit']}). Actual runtime changes with workload.")
         else:
             self.runtime_label.set_text('Calculating…')
@@ -689,20 +727,21 @@ class Window(Adw.ApplicationWindow):
         self.health_fields['health_pct'].set_text(fmt(b.get('health_pct'),'%',1) + (' (estimated)' if b.get('health_source')=='full/design estimate' else '') if b.get('health_pct') is not None else 'Not reported')
         self.health_fields['cycle_count'].set_text(fmt(b.get('cycle_count'),'',0) if b.get('cycle_count') is not None else 'Not reported')
         self.health_fields['health_state'].set_text(b.get('health_state') or 'Not reported')
-        parked=s.get('bypass') and s.get('cap')==100 and s.get('wanted_cap') is not None
-        for k,value in {
-            'cap':f"{fmt(s.get('wanted_cap'),'%',0)} / {fmt(s.get('cap'),'%',0)}"+(' (parked)' if parked else ''),
-            'rate':f"{fmt(s.get('fixed_pd_a'),' A')} / PPS {fmt(s.get('pps_max_a'),' A')}",
-            'buck':f"{fmt(s.get('pps_target_a'),' A')} / {fmt(s.get('buck_icl_a'),' A')}",
-            'voltage':f"{fmt(s.get('max_v'),' V',2)} · {fmt(s.get('min_temp'),'°C',0)}–{fmt(s.get('max_temp'),'°C',0)}",
-            'bypass':f"{'On' if s.get('bypass') else 'Off'} · {fmt(s.get('stall'),'',0)} polls",
-            'service':'Existing service found' if s.get('service_present') else 'Not reported'
-        }.items():self.param_labels[k].set_text(value)
+        if self.protection_built:
+            parked=s.get('bypass') and s.get('cap')==100 and s.get('wanted_cap') is not None
+            for k,value in {
+                'cap':f"{fmt(s.get('wanted_cap'),'%',0)} / {fmt(s.get('cap'),'%',0)}"+(' (parked)' if parked else ''),
+                'rate':f"{fmt(s.get('fixed_pd_a'),' A')} / PPS {fmt(s.get('pps_max_a'),' A')}",
+                'buck':f"{fmt(s.get('pps_target_a'),' A')} / {fmt(s.get('buck_icl_a'),' A')}",
+                'voltage':f"{fmt(s.get('max_v'),' V',2)} · {fmt(s.get('min_temp'),'°C',0)}–{fmt(s.get('max_temp'),'°C',0)}",
+                'bypass':f"{'On' if s.get('bypass') else 'Off'} · {fmt(s.get('stall'),'',0)} polls",
+                'service':'Existing service found' if s.get('service_present') else 'Not reported'
+            }.items():self.param_labels[k].set_text(value)
         return False
 
 class App(Adw.Application):
     def __init__(self,smoke):
-        super().__init__(application_id='io.erhai.PowerManager.Smoke' if smoke else 'io.erhai.PowerManager');self.smoke=smoke
+        super().__init__(application_id='io.erhai.PowerManager.Smoke' if smoke else 'io.erhai.PowerManager');self.smoke=smoke;self.smoke_failed=False
     def do_activate(self):
         win=self.get_active_window()
         if not win:
@@ -746,4 +785,4 @@ class App(Adw.Application):
             win=Window(self,self.smoke)
         win.present()
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('--smoke-test',action='store_true');ns=ap.parse_args();sys.exit(App(ns.smoke_test).run([]))
+    ap=argparse.ArgumentParser();ap.add_argument('--smoke-test',action='store_true');ns=ap.parse_args();app=App(ns.smoke_test);rc=app.run([]);sys.exit(1 if app.smoke_failed else rc)
