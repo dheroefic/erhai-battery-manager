@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample Erhai telemetry once per minute while awake
+
+[Timer]
+OnStartupSec=90s
+OnUnitInactiveSec=60s
+AccuracySec=15s
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample Erhai battery and wake telemetry (read-only)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/lib/erhai-telemetry/telemetry.py sample
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=true
+UMask=0077
+TimeoutStartSec=15s

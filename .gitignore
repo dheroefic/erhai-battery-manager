@@ -1,0 +1,25 @@
+# Build output and machine-local data
+__pycache__/
+*.py[cod]
+*.o
+*.d
+*.log
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+last.json
+dist/
+SHA256SUMS
+README.local-history.md
+recovery/
+ui/audit/
+*.backup
+packaging/
+# Keep only the optional observer source; private kernel review work remains local.
+safety/*
+!safety/OBSERVER.md
+!safety/battery_guard.py
+!safety/notify_guard.py
+!safety/test-thermal.py
+!safety/systemd/
+!safety/systemd/*.service
