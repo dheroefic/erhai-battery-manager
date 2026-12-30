@@ -13,7 +13,7 @@ try:
     DesktopAppInfo=GioUnix.DesktopAppInfo
 except (ImportError,ValueError):
     DesktopAppInfo=Gio.DesktopAppInfo
-from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage
+from model import live, history, mock, draft, DEFAULT, last_fastcharge_observation, wake_display, daily_app_usage, runtime_estimate
 
 def label(text='', cls=None, wrap=False):
     l=Gtk.Label(label=text,xalign=0,wrap=wrap)
@@ -24,10 +24,13 @@ def info_button(explanation):
     """Hover tooltip plus a tap-friendly native popover for touchscreens."""
     b=Gtk.MenuButton(icon_name='dialog-information-symbolic',has_frame=False)
     b.set_valign(Gtk.Align.CENTER);b.set_tooltip_text(explanation)
-    pop=Gtk.Popover()
-    text=label(explanation,wrap=True);text.set_max_width_chars(42)
-    for m in ('top','bottom','start','end'):getattr(text,'set_margin_'+m)(12)
-    pop.set_child(text);b.set_popover(pop)
+    def create_popup(button,*_):
+        if button.get_popover() is not None:return
+        pop=Gtk.Popover()
+        text=label(explanation,wrap=True);text.set_max_width_chars(42)
+        for m in ('top','bottom','start','end'):getattr(text,'set_margin_'+m)(12)
+        pop.set_child(text);button.set_popover(pop)
+    b.set_create_popup_func(create_popup)
     return b
 
 def heading_info(title,explanation,cls='title-3'):
@@ -52,8 +55,15 @@ class Plot(Gtk.Picture):
         surface=cairo.ImageSurface(cairo.FORMAT_ARGB32,width,height)
         cr=cairo.Context(surface)
         self.draw(None,cr,width,height)
-        buf=io.BytesIO();surface.write_to_png(buf)
-        self.set_paintable(Gdk.Texture.new_from_bytes(GLib.Bytes.new(buf.getvalue())))
+        # Avoid PNG compression/decompression for every chart refresh.
+        # Cairo ARGB32 uses native-endian premultiplied pixels.
+        surface.flush()
+        fmt=(Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED if sys.byteorder=='little'
+             else Gdk.MemoryFormat.A8R8G8B8_PREMULTIPLIED)
+        pixels=GLib.Bytes.new(bytes(surface.get_data()))
+        self.set_paintable(Gdk.MemoryTexture.new(width,height,fmt,pixels,surface.get_stride()))
+    def release(self):
+        self.data={};self.set_paintable(None)
     def draw(self,_,cr,w,h):
         if w<100 or h<70:return
         left,right,top,bottom=52,w-15,12,h-34
@@ -170,7 +180,7 @@ class Window(Adw.ApplicationWindow):
         titlecol.append(label('Battery level','dim-label'));self.pct=label('—','hero-value');titlecol.append(self.pct);titlecol.set_hexpand(True);h.append(titlecol)
         self.pill=label('Reading…','status-pill');self.pill.set_valign(Gtk.Align.CENTER);h.append(self.pill);hero.append(h)
         self.progress=Gtk.ProgressBar();self.progress.add_css_class('battery-progress');hero.append(self.progress)
-        self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
+        self.runtime_label=label('Calculating…','heading');hero.append(self.runtime_label);self.status=label('Reading…','dim-label',True);hero.append(self.status);self.protocol=label('Protocol: reading…','dim-label',True);hero.append(self.protocol);overview.append(hero)
         # Two uncluttered metric tiles.
         self.cards={};self.metric_cards={}
         grid=Gtk.Grid(column_spacing=14,row_spacing=14,column_homogeneous=True)
@@ -250,8 +260,21 @@ class Window(Adw.ApplicationWindow):
         if self.stack.get_visible_child_name()!='apps' or active!=['apps'] or self.apps_list.get_row_at_index(1) is None:
             if self.apps_busy and time.monotonic()<self.smoke_deadline:return True
             print('Apps view smoke assertion failed',file=sys.stderr);app.quit();return False
-        if not isinstance(self.sleep.get_header_suffix(),Gtk.MenuButton) or self.sleep.get_header_suffix().get_popover() is None:
+        if 'remaining' not in self.runtime_label.get_text():
+            print('Runtime estimate smoke assertion failed',file=sys.stderr);app.quit();return False
+        # Inactive help stays unallocated; active help creates its popover on demand.
+        if not isinstance(self.sleep.get_header_suffix(),Gtk.MenuButton) or self.sleep.get_header_suffix().get_popover() is not None:
+            print('Lazy info allocation assertion failed',file=sys.stderr);app.quit();return False
+        self.apps_help.popup()
+        if self.apps_help.get_popover() is None:
             print('Touch info popover assertion failed',file=sys.stderr);app.quit();return False
+        self.apps_help.popdown()
+        # Render a compact texture directly and check the Cairo → GDK path.
+        graph=Plot('pct',(0,100),'%',(.2,.75,.49),compact=True)
+        graph.update({'rows':[{'ts':1,'battery':{'pct':74,'online':0}}],'start':0,'end':2})
+        if not isinstance(graph.get_paintable(),Gdk.MemoryTexture):
+            print('Direct plot texture assertion failed',file=sys.stderr);app.quit();return False
+        graph.release()
         # Test what is actually painted, not just the selection flag. Simulate
         # the non-selected row retaining pointer hover after a touch.
         inactive=self.nav_rows['activity'];active_row=self.nav_rows['apps']
@@ -277,7 +300,18 @@ class Window(Adw.ApplicationWindow):
         app.quit();return False
     def select_page(self,_,row):
         if not row:return
+        previous=self.stack.get_visible_child_name()
         self.stack.set_visible_child_name(row.key)
+        if previous!=row.key:
+            if previous=='overview' and hasattr(self,'chart'):
+                for graph in (self.chart,self.temp_chart,self.power_chart):graph.release()
+            if previous=='activity':
+                for group,rows in ((self.wakes,self.wake_rows),(self.events,self.event_rows),(self.sleep,self.sleep_rows),(self.timeline,self.timeline_rows)):
+                    for old_row in rows:group.remove(old_row)
+                    rows.clear()
+            if previous=='apps' and hasattr(self,'apps_list'):
+                self.apps_list.remove_all();self.apps_key=None
+
         for key,nav_row in self.nav_rows.items():
             if key==row.key:nav_row.add_css_class('active-tab')
             else:nav_row.remove_css_class('active-tab')
@@ -286,7 +320,7 @@ class Window(Adw.ApplicationWindow):
         elif self.timer_id is not None:self.refresh(force=True)
         self.split.set_show_content(True)
     def build_apps_page(self,page):
-        page.append(heading_info('App usage','CPU share is measured CPU time divided by total tracked app CPU time, not battery percentage. Duration is CPU time, not screen time. GPU, display energy and untracked apps are excluded. On battery uses only intervals with unplugged endpoints.','title-2'))
+        app_heading=heading_info('App usage','CPU share is measured CPU time divided by total tracked app CPU time, not battery percentage. Duration is CPU time, not screen time. GPU, display energy and untracked apps are excluded. On battery uses only intervals with unplugged endpoints.','title-2');page.append(app_heading);self.apps_help=app_heading.get_last_child()
         self.day_strip=Gtk.Box(spacing=4,homogeneous=True);self.day_strip.add_css_class('linked')
         self.day_buttons=[]
         page.append(self.day_strip)
@@ -347,7 +381,7 @@ class Window(Adw.ApplicationWindow):
     def render_apps(self,key,result,error):
         self.apps_busy=False
         pending=self.apps_pending;self.apps_pending=False
-        if self.closed:return False
+        if self.closed or self.stack.get_visible_child_name()!='apps':return False
         if key!=(self.app_day,self.apps_mode.get_selected()==1):
             self.refresh_apps(force=True);return False
         if error:self.apps_coverage.set_text('Unable to read app usage: '+error);return False
@@ -380,7 +414,8 @@ class Window(Adw.ApplicationWindow):
         for m in ('top','bottom','start','end'):getattr(box,'set_margin_'+m)(24)
         clamp.set_child(box);scroll.set_child(clamp);self.stack.add_named(scroll,key);return box
     def theme_changed(self,*_):
-        for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(graph.data)
+        if self.stack.get_visible_child_name()=='overview':
+            for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(graph.data)
     def set_refresh(self,index):
         self.refresh_interval=(2,5,10,30)[index]
         if self.timer_id: GLib.source_remove(self.timer_id)
@@ -459,6 +494,20 @@ class Window(Adw.ApplicationWindow):
         pct=b.get('pct');self.pct.set_text(fmt(pct,'%',0));self.progress.set_fraction(min(1,max(0,(pct or 0)/100)))
         self.cards['temp'].set_text(fmt(b.get('temp_c'),' °C'));self.cards['w'].set_text(fmt(b.get('w'),' W'))
         self.pill.set_text('Plugged in' if b.get('online')==1 else 'On battery' if b.get('online')==0 else 'Unknown')
+        estimate=runtime_estimate(b,d.get('runtime_discharge'))
+        if estimate is not None:
+            hours=estimate['hours']
+            minutes=max(0,int(round(hours*4))*15)
+            remaining='>48 h' if hours>48 else '<15 min' if minutes==0 else (f'{minutes//60} h {minutes%60:02d} min' if minutes>=60 else f'{minutes} min')
+            self.runtime_label.set_text('~ '+remaining+' remaining')
+            self.runtime_label.set_tooltip_text(
+                f"Estimate from {estimate['source']} and {estimate['seconds']/60:.0f} min of recent discharge "
+                f"({estimate['rate']:.1f} {estimate['unit']}). Actual runtime changes with workload.")
+        else:
+            self.runtime_label.set_text('Calculating…')
+            self.runtime_label.set_tooltip_text('Needs at least 3 minutes of valid recent unplugged discharge and readable battery capacity.')
+        self.runtime_label.set_visible(b.get('online')==0 and b.get('pct') is not None)
+
         self.status.set_text(f"{b.get('status') or ('No system battery detected' if not b.get('capabilities',{}).get('battery',True) else 'Unknown')}   ·   Pack {fmt(b.get('v'),' V',2)}   ·   Battery current {fmt(b.get('a'),' A',2)}")
         proto=b.get('usb_protocol',{}); reported=proto.get('type','Not reported')
         if proto.get('pps_advertised') and reported=='USB PD':reported+=' (PPS advertised)'
@@ -484,13 +533,13 @@ class Window(Adw.ApplicationWindow):
         if danger:
             why='Battery too hot' if temp is not None and temp>=42 else 'Battery too cold' if temp is not None and temp<=5 else 'Battery temperature unavailable'
             self.danger_label.set_text('DANGER — '+why+'. Disconnect the charger if charging protection is not confirmed.')
-        if history_changed:
+        if history_changed and self.stack.get_visible_child_name()=='overview':
             for graph in (self.chart,self.temp_chart,self.power_chart):graph.update(d)
         self.history_note.set_text(f"{len(d['rows'])} samples")
         self.energy_in.set_text(f"{d['charge_wh']:.2f} Wh" if d['covered_hours']>0 else '—');self.energy_out.set_text(f"{d['discharge_wh']:.2f} Wh" if d['covered_hours']>0 else '—')
         self.coverage.set_text(f"{d['covered_hours']:.2f} h sampled · estimated")
         self.suspend_ok.set_text(fmt(d.get('suspend_ok'),'',0));self.suspend_fail.set_text(fmt(d.get('suspend_fail'),'',0))
-        if history_changed:
+        if history_changed and self.stack.get_visible_child_name()=='activity':
             for r in self.wake_rows:self.wakes.remove(r)
             self.wake_rows=[]
             for name,count in d['wakes'] or [('No wakeup history',0)]:
