@@ -1,3 +1,4 @@
+from contextlib import closing
 import sys,tempfile,pathlib,unittest,json,time,sqlite3
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'ui'))
 from model import settings,history,draft,usb_report,wake_display,protocol_from_events
@@ -17,7 +18,7 @@ class ModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);now=time.time()
             row={'ts':now-10,'battery':{'pct':50}}
-            with sqlite3.connect(p/'telemetry.sqlite3') as c:
+            with closing(sqlite3.connect(p/'telemetry.sqlite3')) as c, c:
                 c.execute('CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)')
                 c.execute('INSERT INTO samples VALUES (?,?)',(row['ts'],json.dumps(row)))
             (p/'2026-12-30.jsonl').write_text(json.dumps(row)+'\n')
@@ -26,7 +27,7 @@ class ModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);now=time.time()
             row={"ts":now-60,"battery":{"pct":50,"temp_c":32,"w":-2,"online":0,"unneeded":123},"policy":{"bypass_requested":True},"policy_changes":["bypass_requested"],"interval":{"valid":True,"seconds":60,"estimated_wh":-0.05},"unused":["big metadata"]*1000}
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
                 c.execute("INSERT INTO samples VALUES (?,?)",(row["ts"],json.dumps(row)))
             h=history(p,24,now)
@@ -50,7 +51,7 @@ class ModelTests(unittest.TestCase):
                {'ts':now-8*3600,'boot':'same','mono':100,'boottime':100,'battery':{'pct':60,'online':0},'suspend':{'success':1,'fail':0}},
                {'ts':now-1,'boot':'same','mono':160,'boottime':100+8*3600,'battery':{'pct':57,'online':0},'suspend':{'success':2,'fail':0},'policy':{'bypass_requested':False},'policy_changes':['bypass_requested']},
             ]
-            with sqlite3.connect(p/'telemetry.sqlite3') as c:
+            with closing(sqlite3.connect(p/'telemetry.sqlite3')) as c, c:
                 c.execute('CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)')
                 c.executemany('INSERT INTO samples VALUES (?,?)',[(r['ts'],json.dumps(r)) for r in rows])
             h=history(p,24,now)
@@ -59,7 +60,7 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(h['suspend_ok'],1)
             self.assertEqual(h['policy_events'][0]['value'],False)
             rows[1]['battery']['online']=1
-            with sqlite3.connect(p/'telemetry.sqlite3') as c:c.execute('UPDATE samples SET payload=? WHERE ts=?',(json.dumps(rows[1]),rows[1]['ts']))
+            with closing(sqlite3.connect(p/'telemetry.sqlite3')) as c, c:c.execute('UPDATE samples SET payload=? WHERE ts=?',(json.dumps(rows[1]),rows[1]['ts']))
             self.assertIsNone(history(p,24,now)['sleep_sessions'][0]['loss_pct'])
     def test_protocol_reverse_latest_first(self):
         events=[(9,'sc8547a: auto: step to curve[2] target_vbat 4535 code 29 (clamped 29)'),(8,'sc8547a: master CP enabled — fastchg delivering (vbus 8628 mV vbat 4257 mV, curr code 35)'),(7,'sc8547a: charger removed, USB route restored'),(6,'erhai_pps: CP slave closing')]
@@ -70,7 +71,7 @@ class ModelTests(unittest.TestCase):
     def test_window_boundary_does_not_count_earlier_energy(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);now=time.time();r={'ts':now-3590,'battery':{'pct':50},'interval':{'valid':True,'seconds':60,'estimated_wh':1}}
-            with sqlite3.connect(p/'telemetry.sqlite3') as c:
+            with closing(sqlite3.connect(p/'telemetry.sqlite3')) as c, c:
                 c.execute('CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)')
                 c.execute('INSERT INTO samples VALUES (?,?)',(r['ts'],json.dumps(r)))
             self.assertEqual(history(p,1,now)['charge_wh'],0)

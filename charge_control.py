@@ -46,10 +46,16 @@ def validate(cap, rate=None):
 
 def trusted(p):
     try:
-        s = p.stat()
-        return not p.is_symlink() and stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022
-    except OSError:
-        return False
+        s=p.lstat()
+        if not stat.S_ISREG(s.st_mode) or s.st_uid!=0 or s.st_mode & 0o022:return False
+        # A protected executable in a writable parent can still be replaced.
+        # Fail closed on a symlink or non-root-owned/writable directory chain.
+        for parent in p.absolute().parents:
+            d=parent.lstat()
+            if (not stat.S_ISDIR(d.st_mode) or d.st_uid!=0 or d.st_mode & 0o002
+                or (d.st_mode & 0o020 and d.st_gid!=0)):return False
+        return True
+    except OSError:return False
 
 
 def legacy_unit(root):
@@ -142,7 +148,7 @@ def write_verified(path, value):
 def generic_apply(root, battery, cap):
     validate(cap)
     target = generic_target(root)
-    if target is None or target.name != battery or (root / CAP).exists(): raise RuntimeError('Battery changed; refresh first.')
+    if target is None or target.name != battery or (root / CAP).exists() or (root / RATE).exists() or (root/'sys/class/power_supply/erhai-adsp-bat').exists(): raise RuntimeError('Battery changed or vendor policy owns it; refresh first.')
     path = target / 'charge_control_end_threshold'
     if not path.is_file(): raise RuntimeError('Charge threshold unavailable.')
     start = integer(target / 'charge_control_start_threshold')
@@ -291,6 +297,9 @@ def main():
     try:
         fd = os.open('/run/erhai-charge-settings.lock', os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR, 0o600)
         with os.fdopen(fd, 'w') as lock:
+            lockstat=os.fstat(lock.fileno())
+            if not stat.S_ISREG(lockstat.st_mode) or lockstat.st_uid!=0 or lockstat.st_mode & 0o022:
+                raise RuntimeError('Untrusted charging settings lock.')
             # Unified helper acquires the same lock itself; never nest it.
             if a.mode == 'unified':
                 validate(a.cap,a.rate)

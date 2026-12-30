@@ -3,7 +3,7 @@
 set -eu
 umask 022
 cd "$(dirname "$0")"
-version="${1:-0.6.3}"
+version="${1:-0.6.4}"
 architecture="${2:-all}"
 if [ "$#" -gt 2 ]; then echo "Usage: $0 [version] [all|arm64|amd64]" >&2; exit 2; fi
 case "$architecture" in all|arm64|amd64) ;; *) echo "Unsupported package architecture: $architecture" >&2; exit 2;; esac

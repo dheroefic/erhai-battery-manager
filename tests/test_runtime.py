@@ -1,3 +1,4 @@
+from contextlib import closing
 import json, pathlib, sqlite3, tempfile, time, unittest, sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'ui'))
 from model import history,runtime_estimate
@@ -36,13 +37,13 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d)
             rows=[row(now-300),row(now-240),row(now-180),row(now-120,False),row(now-60),row(now-1)]
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
                 c.executemany("INSERT INTO samples VALUES (?,?)",[(r["ts"],json.dumps(r)) for r in rows])
             h=history(p,24,now)
             self.assertEqual(h["runtime_discharge"]["count"],2)
             self.assertIsNone(runtime_estimate(self.b,h["runtime_discharge"],now))
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 r=row(now-120)
                 c.execute("UPDATE samples SET payload=? WHERE ts=?",(json.dumps(r),r["ts"]))
             h=history(p,24,now)

@@ -1,3 +1,4 @@
+from contextlib import closing
 from unittest.mock import patch
 import json, pathlib, sqlite3, tempfile, time, unittest, sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
@@ -31,7 +32,7 @@ class AppImpactTests(unittest.TestCase):
             def row(ts,mono,cpu):
                 return {"ts":ts,"boot":"same","mono":mono,"boottime":mono,"wake":{},"suspend":{"success":0,"fail":0},"cpu":None,"battery":{"online":0,"w":-3,"a":-0.7,"pct":50},"app_cpu":{"app-x.scope":[1,cpu,"x"]}}
             old=row(now-120,100,0);old.pop("app_cpu")
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
                 c.execute("INSERT INTO samples VALUES (?,?)",(old["ts"],json.dumps(old)))
             with patch("telemetry.sample",side_effect=[row(now-60,160,1000000),row(now,220,3000000)]):
@@ -39,7 +40,7 @@ class AppImpactTests(unittest.TestCase):
                 new=collect(p,use_journal=False)
             self.assertEqual(new["app_cpu_delta"]["cpu_usec"],{"x":2000000})
             self.assertNotIn("app_cpu",new)
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM samples").fetchone()[0],3)
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM app_cpu_baseline").fetchone()[0],1)
                 self.assertEqual(json.loads(c.execute("SELECT payload FROM samples WHERE ts=?",(old["ts"],)).fetchone()[0]),old)
@@ -57,7 +58,7 @@ class AppImpactTests(unittest.TestCase):
               row(end,{"Tomorrow":2000000},True)]
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d)
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
                 c.executemany("INSERT INTO samples VALUES (?,?)",[(r["ts"],json.dumps(r)) for r in rows])
             all_apps=daily_app_usage(p,day,now=end+60)
@@ -74,7 +75,7 @@ class AppImpactTests(unittest.TestCase):
             def row(ts,secs,usage,on):
                 return {"ts":ts,"battery":{"pct":50},"app_cpu_delta":{"seconds":secs,"cpu_usec":usage,"on_battery":on}}
             rows=[row(now-3590,60,{"Excluded":100000000},True),row(now-120,60,{"Firefox":12000000,"Editor":1000000},True),row(now-60,60,{"Firefox":12000000,"Editor":0},False)]
-            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+            with closing(sqlite3.connect(p/"telemetry.sqlite3")) as c, c:
                 c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
                 c.executemany("INSERT INTO samples VALUES (?,?)",[(r["ts"],json.dumps(r)) for r in rows])
             h=history(p,1,now)

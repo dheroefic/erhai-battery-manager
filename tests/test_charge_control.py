@@ -105,6 +105,21 @@ class ChargeControlTests(unittest.TestCase):
         with patch('charge_control.capability',return_value=info), patch('charge_control.os.geteuid',return_value=1000), patch('charge_control.subprocess.run',return_value=SimpleNamespace(returncode=126,stdout='',stderr='')) as run:
             with self.assertRaisesRegex(RuntimeError,'Authentication cancelled'):apply_local(80,2000,info)
             self.assertEqual(run.call_count,1)
+    def test_trusted_rejects_user_writable_parent(self):
+        from charge_control import trusted
+        from types import SimpleNamespace
+        import stat
+        p=Path('/usr/lib/erhai-battery-manager/charge_control.py')
+        def attrs(path):
+            if path==p:return SimpleNamespace(st_mode=stat.S_IFREG|0o755,st_uid=0,st_gid=0)
+            mode=0o775 if path==p.parent else 0o755
+            return SimpleNamespace(st_mode=stat.S_IFDIR|mode,st_uid=0,st_gid=1000 if path==p.parent else 0)
+        with patch('pathlib.Path.lstat',autospec=True,side_effect=attrs):self.assertFalse(trusted(p))
+    def test_generic_does_not_bypass_vendor_policy(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);base='sys/class/power_supply/erhai-adsp-bat/'
+            self.put(p,base+'type','Battery');self.put(p,base+'charge_control_end_threshold',90)
+            with self.assertRaisesRegex(RuntimeError,'vendor policy'):generic_apply(p,'erhai-adsp-bat',80)
     def test_generic_battery_threshold(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);base='sys/class/power_supply/BAT0/'
