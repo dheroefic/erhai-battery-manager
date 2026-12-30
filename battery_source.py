@@ -46,7 +46,7 @@ def source_online(root,erhai):
 
 def sample_battery(root=Path('/')):
     bat,erhai,count=discover(root);online,source=source_online(root,erhai)
-    empty={'pct':None,'temp_c':None,'v':None,'a':None,'w':None,'status':None,'charge_now_mah':None,'full_mah':None,'health_pct':None,'health_source':None,'health_state':None,'cycle_count':None,'charge_limit_pct':None}
+    empty={'pct':None,'temp_c':None,'v':None,'a':None,'w':None,'status':None,'charge_now_mah':None,'full_mah':None,'energy_now_wh':None,'energy_full_wh':None,'health_pct':None,'health_source':None,'health_state':None,'cycle_count':None,'charge_limit_pct':None}
     b=dict(empty,online=online,battery_name=bat.name if bat else None,battery_count=count,erhai=erhai)
     caps={'battery':bat is not None,'erhai':erhai,'temperature':False,'power':False,'health_pct':False,'health_state':False,'cycle_count':False,'charge_limit':False,'protocol':False,'wakeup':any((root/'sys/class/wakeup').glob('wakeup*')),'suspend_stats':(root/'sys/power/suspend_stats/success').exists(),'cpu_cooling':any((root/'sys/class/thermal').glob('cooling_device*')),'cpu_caps':any((root/'sys/devices/system/cpu/cpufreq').glob('policy*'))}
     if bat:
@@ -72,6 +72,7 @@ def sample_battery(root=Path('/')):
         health=soh if soh is not None else ratio if ratio is not None and 0<ratio<=120 else None
         b.update(pct=number(bat/'capacity',lo=0,hi=100),temp_c=number(bat/'temp',10,-40,85),v=v,a=a,w=w,status=status,
             charge_now_mah=number(bat/'charge_now',1000,0),full_mah=number(bat/'charge_full',1000,0),
+            energy_now_wh=number(bat/'energy_now',1_000_000,0,10000),energy_full_wh=number(bat/'energy_full',1_000_000,0.001,10000),
             health_pct=health,health_source='state_of_health' if soh is not None else 'full/design estimate' if health is not None else None,
             health_state=read(bat/'health'),cycle_count=number(bat/'cycle_count',lo=0,hi=100000),charge_limit_pct=number(bat/'charge_control_end_threshold',lo=0,hi=100))
         for flag,files in {'temperature':('temp',),'power':('power_now','current_now'),'health_pct':('state_of_health','charge_full_design','energy_full_design'),'health_state':('health',),'cycle_count':('cycle_count',),'charge_limit':('charge_control_end_threshold',)}.items():

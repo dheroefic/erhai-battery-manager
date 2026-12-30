@@ -149,6 +149,7 @@ def history(path=DEFAULT,hours=24,now=None):
     suspend_ok=suspend_fail=0; suspend_pairs=0; previous=None
     app_time=Counter();app_seconds=Counter();app_battery=Counter();app_coverage=0.0
     sleep_sessions=deque(maxlen=8); policy_events=deque(maxlen=12); latest_policy=None; policy_ts=None
+    runtime={'mah':0.,'mah_seconds':0.,'wh':0.,'wh_seconds':0.,'count':0,'ts':None,'battery_name':None}
     for r in _history_rows(path,cutoff,now):
         # Plots need only four battery fields; aggregate full payload once, then release it.
         rows.append({"ts":r["ts"],"battery":{k:r["battery"].get(k) for k in ("pct","temp_c","w","online")}})
@@ -184,6 +185,24 @@ def history(path=DEFAULT,hours=24,now=None):
             for changed in r.get('policy_changes',[]):
                 if isinstance(changed,str):policy_events.append({'ts':r['ts'],'field':changed,'value':pol.get(changed)})
         i=r.get('interval',{})
+        # Use only the latest contiguous, awake, unplugged discharge intervals
+        # within a short window. Drop prior history at mode changes or gaps.
+        if r['ts']>=now-900:
+            seconds=i.get('seconds')
+            mah=i.get('estimated_mah');wh=i.get('estimated_wh')
+            valid=(i.get('valid') is True and i.get('online') is False and r['battery'].get('online')==0
+                   and isinstance(seconds,(int,float)) and 0<seconds<=180 and r['ts']-seconds>=now-900
+                   and ((isinstance(mah,(int,float)) and math.isfinite(mah) and mah<0)
+                        or (isinstance(wh,(int,float)) and math.isfinite(wh) and wh<0)))
+            name=r['battery'].get('battery_name')
+            if not valid or (runtime['ts'] is not None and (name!=runtime['battery_name'] or abs(r['ts']-seconds-runtime['ts'])>5)):
+                runtime={'mah':0.,'mah_seconds':0.,'wh':0.,'wh_seconds':0.,'count':0,'ts':None,'battery_name':None}
+            if valid:
+                if isinstance(mah,(int,float)) and math.isfinite(mah) and mah<0:
+                    runtime['mah']-=mah;runtime['mah_seconds']+=seconds
+                if isinstance(wh,(int,float)) and math.isfinite(wh) and wh<0:
+                    runtime['wh']-=wh;runtime['wh_seconds']+=seconds
+                runtime['count']+=1;runtime['ts']=r['ts'];runtime['battery_name']=name
         if i.get('valid') and isinstance(i.get('estimated_wh'),(int,float)) and r['ts']-i.get('seconds',0)>=cutoff:
             w=i['estimated_wh'];charge+=max(w,0);discharge+=max(-w,0);covered+=i.get('seconds',0)
         if r['ts']-i.get('elapsed_including_suspend_s',i.get('seconds',0))>=cutoff:
@@ -197,7 +216,39 @@ def history(path=DEFAULT,hours=24,now=None):
         impact="High" if ratio>=0.10 else "Medium" if ratio>=1/60 else "Low"
         app_impact.append({"name":name,"cpu_seconds":cpu_seconds,"battery_cpu_seconds":app_battery[name],
                            "core_pct":100*ratio,"impact":impact,"observed_seconds":app_seconds[name]})
-    return {'app_impact':app_impact,'app_coverage':app_coverage,'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
+    return {'runtime_discharge':runtime,'app_impact':app_impact,'app_coverage':app_coverage,'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
+
+def runtime_estimate(b, runtime, now=None):
+    """Estimate hours to zero from recent measured discharge and reported capacity."""
+    now=time.time() if now is None else now
+    if b.get('online')!=0 or b.get('status') not in ('Discharging',None):return None
+    if not isinstance(runtime,dict) or runtime.get('count',0)<3:return None
+    ts=runtime.get('ts')
+    if not isinstance(ts,(int,float)) or not 0<=now-ts<=180:return None
+    if runtime.get('battery_name')!=b.get('battery_name'):return None
+    pct=b.get('pct')
+    if not isinstance(pct,(int,float)) or not math.isfinite(pct) or not 0<=pct<=100:return None
+    def valid(x,zero=False):return isinstance(x,(int,float)) and math.isfinite(x) and (x>=0 if zero else x>0)
+    # Actual energy/charge counters preferred. SOC x full capacity is a fallback,
+    # and uses the same units as the interval drain instead of assuming voltage.
+    for field,full,key,min_rate,unit in (
+        ('energy_now_wh','energy_full_wh','wh',0.15,'W'),
+        ('charge_now_mah','full_mah','mah',20.,'mA'),
+    ):
+        seconds=runtime.get(key+'_seconds',0);amount=runtime.get(key)
+        if not isinstance(seconds,(int,float)) or seconds<180 or not valid(amount):continue
+        rate=amount*3600/seconds
+        if rate<min_rate:continue
+        remaining=b.get(field);capacity=b.get(full)
+        if valid(remaining,True) and (not valid(capacity) or remaining<=capacity*1.05):
+            source='reported '+('energy' if key=='wh' else 'charge')+' remaining'
+        elif valid(capacity):
+            remaining=capacity*pct/100;source='reported full capacity × battery level'
+        else:continue
+        hours=remaining/rate
+        if math.isfinite(hours) and hours>=0:
+            return {'hours':hours,'rate':rate,'unit':unit,'seconds':seconds,'source':source}
+    return None
 
 def daily_app_usage(path=DEFAULT, day=None, now=None, on_battery=False):
     """Local calendar-day CPU share of tracked apps; never battery percentage."""
@@ -232,4 +283,4 @@ def mock():
     for i in range(121):
         t=now-(120-i)*60
         rows.append({'ts':t,'battery':{'pct':65-i*.15 if i<50 else 57+(i-50)*.2,'temp_c':33+2*math.sin(i/12),'w':-4 if i<50 else 9,'online':int(i>=50)}})
-    return {'pct':71,'temp_c':35.8,'w':8.9,'status':'Charging','v':3.9,'a':2.28,'online':1},{},{'cap':90,'wanted_cap':90,'fixed_pd_a':3,'pps_max_a':5,'pps_target_a':5,'buck_icl_a':3,'pps_stop_soc':80,'max_v':4.49,'max_temp':45,'min_temp':-5,'stall':15,'bypass':False,'service_present':True},{'rows':rows,'charge_wh':8.7,'discharge_wh':3.6,'covered_hours':2,'wakes':[('wakeup6:touchscreen',42),('wakeup1:usb',9)],'events':[('pps',12)],'start':now-7200,'end':now}
+    return {'pct':71,'temp_c':35.8,'w':-4.2,'status':'Discharging','v':3.9,'a':-1.08,'online':0,'full_mah':12000},{},{'cap':90,'wanted_cap':90,'fixed_pd_a':3,'pps_max_a':5,'pps_target_a':5,'buck_icl_a':3,'pps_stop_soc':80,'max_v':4.49,'max_temp':45,'min_temp':-5,'stall':15,'bypass':False,'service_present':True},{'runtime_discharge':{'count':5,'ts':now,'battery_name':None,'mah':83.333333,'mah_seconds':300,'wh':0,'wh_seconds':0},'rows':rows,'charge_wh':8.7,'discharge_wh':3.6,'covered_hours':2,'wakes':[('wakeup6:touchscreen',42),('wakeup1:usb',9)],'events':[('pps',12)],'start':now-7200,'end':now}
