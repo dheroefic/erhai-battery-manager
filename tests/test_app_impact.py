@@ -3,7 +3,7 @@ import json, pathlib, sqlite3, tempfile, time, unittest, sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'ui'))
 from telemetry import app_cpu_sample, app_cpu_delta, collect
-from model import history
+from model import history, daily_app_usage
 
 class AppImpactTests(unittest.TestCase):
     def test_cgroup_scope_only(self):
@@ -44,6 +44,30 @@ class AppImpactTests(unittest.TestCase):
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM app_cpu_baseline").fetchone()[0],1)
                 self.assertEqual(json.loads(c.execute("SELECT payload FROM samples WHERE ts=?",(old["ts"],)).fetchone()[0]),old)
                 self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+    def test_daily_cpu_share_including_battery_filter_and_midnight(self):
+        import datetime
+        day=datetime.date(2026,12,30)
+        start=datetime.datetime.combine(day,datetime.time.min).timestamp()
+        end=start+86400
+        def row(ts,usage,battery):
+            return {"ts":ts,"battery":{"pct":50},"app_cpu_delta":{"seconds":60,"cpu_usec":usage,"on_battery":battery}}
+        rows=[row(start+20,{"Excluded":9000000},True),
+              row(start+120,{"Browser":3000000,"Editor":1000000},True),
+              row(start+180,{"Editor":4000000},False),
+              row(end,{"Tomorrow":2000000},True)]
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)
+            with sqlite3.connect(p/"telemetry.sqlite3") as c:
+                c.execute("CREATE TABLE samples(ts REAL PRIMARY KEY,payload TEXT NOT NULL)")
+                c.executemany("INSERT INTO samples VALUES (?,?)",[(r["ts"],json.dumps(r)) for r in rows])
+            all_apps=daily_app_usage(p,day,now=end+60)
+            self.assertEqual([a["name"] for a in all_apps["apps"]],["Editor","Browser"])
+            self.assertAlmostEqual(sum(a["share"] for a in all_apps["apps"]),100)
+            self.assertEqual(all_apps["total_cpu"],8)
+            battery=daily_app_usage(p,day,now=end+60,on_battery=True)
+            self.assertEqual(battery["apps"][0]["name"],"Browser")
+            self.assertAlmostEqual(battery["apps"][0]["share"],75)
+            self.assertEqual(battery["coverage"],60)
     def test_rank_history_boundaries_and_no_fake_energy(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);now=time.time()

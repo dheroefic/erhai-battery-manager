@@ -199,6 +199,29 @@ def history(path=DEFAULT,hours=24,now=None):
                            "core_pct":100*ratio,"impact":impact,"observed_seconds":app_seconds[name]})
     return {'app_impact':app_impact,'app_coverage':app_coverage,'rows':rows,'charge_wh':charge,'discharge_wh':discharge,'covered_hours':covered/3600,'wakes':wakes.most_common(8),'events':events.most_common(8),'sleep_sessions':list(sleep_sessions), 'policy_events':list(policy_events), 'latest_policy':latest_policy,'policy_ts':policy_ts,'suspend_ok':suspend_ok if suspend_pairs else None,'suspend_fail':suspend_fail if suspend_pairs else None,'start':max(cutoff, min(rows[0]['ts'],now-60)) if rows else cutoff,'end':now}
 
+def daily_app_usage(path=DEFAULT, day=None, now=None, on_battery=False):
+    """Local calendar-day CPU share of tracked apps; never battery percentage."""
+    now=time.time() if now is None else now
+    day=dt.datetime.fromtimestamp(now).date() if day is None else day
+    start=dt.datetime.combine(day,dt.time.min).timestamp()
+    end=min(now,dt.datetime.combine(day+dt.timedelta(days=1),dt.time.min).timestamp())
+    app_time=Counter();coverage=0.
+    if end>start:
+        for r in _history_rows(path,start,end):
+            a=r.get("app_cpu_delta")
+            if not isinstance(a,dict):continue
+            secs=a.get("seconds");cpus=a.get("cpu_usec")
+            # Do not split a cumulative counter interval crossing midnight.
+            if not isinstance(secs,(int,float)) or not 0<secs<=180 or r["ts"]-secs<start or r["ts"]>=end:continue
+            if not isinstance(cpus,dict) or (on_battery and a.get("on_battery") is not True):continue
+            coverage+=secs
+            for name,us in cpus.items():
+                if isinstance(name,str) and isinstance(us,(int,float)) and math.isfinite(us) and us>0:
+                    app_time[name]+=us/1e6
+    total=sum(app_time.values())
+    return {"day":day,"coverage":coverage,"total_cpu":total,
+            "apps":[{"name":name,"cpu_seconds":sec,"share":100*sec/total} for name,sec in app_time.most_common()] if total else []}
+
 def draft(cap, rate):
     if not isinstance(cap,int) or not 50<=cap<=90: raise ValueError('Charge limit must be 50–90%.')
     if not isinstance(rate,int) or not 500<=rate<=3000 or rate%100: raise ValueError('Fixed-PD limit must be 500–3000 mA in 100 mA steps.')
