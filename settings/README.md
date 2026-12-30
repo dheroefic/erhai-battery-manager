@@ -1,0 +1,4 @@
+# Charge limit API (staged, not installed)
+This replaces the *existing* erhai-charging-limits.service only after the new unified kernel completes hardware safety validation. It adds no service or automatic charger writer. Values are root-authorized and limited to the current established safety ceiling (90%, fixed PD 3 A). Actual PPS input/current remains distinct. The validation marker must identify the exact tested running kernel and be root-owned; a new kernel invalidates it.
+
+The existing b4 bypass can park max_soc and the PPS stall counter. Do not install this candidate over b4. There is no root authorization bypass, and the active UI continues preview-only. Mock tests verify refusal when prerequisite absent, wrong kernel, invalid inputs, and correct writes to *only* the two settings in a fixture. Actual sysfs or charging state has not been written.

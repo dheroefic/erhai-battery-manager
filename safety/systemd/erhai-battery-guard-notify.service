@@ -1,0 +1,14 @@
+[Unit]
+Description=Erhai battery temperature GNOME notification
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/erhai-battery-guard/notify_guard.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

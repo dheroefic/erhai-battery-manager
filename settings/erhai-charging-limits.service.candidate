@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Erhai charging limits (unified policy)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/erhai-battery-manager/charge_limits.py apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
