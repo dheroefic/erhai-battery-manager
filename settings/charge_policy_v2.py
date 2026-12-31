@@ -1,0 +1,145 @@
+#!/usr/bin/python3 -I
+"""B9 kernel-owned policy. Existing boot service is the only sysfs writer."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+ROOT=Path("/")
+BASE="sys/module/erhai_otg_glink/parameters/"
+VERSION=BASE+"charge_policy_version"
+CAP=BASE+"max_soc"
+DELTA=BASE+"charge_resume_delta"
+MANUAL=BASE+"manual_bypass"
+ACTIVE=BASE+"manual_bypass_active"
+RATE="sys/module/erhai_pps/parameters/pps_pd9v_icl_ma"
+STALL="sys/module/erhai_pps/parameters/pps_stall_polls"
+THERMAL=BASE+"thermal_inhibit"
+CONFIG="etc/erhai/charging-limits-v2.conf"
+MARKER="etc/erhai/charge-policy-validated"
+SERVICE="erhai-charging-limits.service"
+FIELDS=("max_soc","fixed_pd_ma","resume_delta","manual_bypass")
+
+def trusted(p,root):
+    if p.is_symlink() or not p.is_file():return False
+    if root!=ROOT:return True
+    return p.stat().st_uid==0 and not p.stat().st_mode & 0o022 and all(
+        q.is_dir() and not q.is_symlink() and q.stat().st_uid==0 and not q.stat().st_mode & 0o022 for q in p.parents)
+
+def ready(root):
+    return ((root/VERSION).is_file() and (root/VERSION).read_text().strip()=="2"
+            and all((root/f).is_file() for f in (CAP,RATE,DELTA,MANUAL,ACTIVE,THERMAL,STALL))
+            and trusted(root/MARKER,root)
+            and (root/MARKER).read_text().strip()==(root/"proc/sys/kernel/osrelease").read_text().strip()
+            and int((root/STALL).read_text().strip())>0)
+
+def validate(cap,rate,delta,manual):
+    if type(cap) is not int or not 50<=cap<=90:raise ValueError("Charge limit must be 50–90%.")
+    if type(rate) is not int or not 500<=rate<=3000 or rate%100:raise ValueError("Fixed PD current 500–3000mA in 100mA steps.")
+    if type(delta) is not int or not 1<=delta<=5:raise ValueError("Resume hysteresis must be 1–5%.")
+    if type(manual) is not int or manual not in (0,1):raise ValueError("Invalid bypass request.")
+    return cap,rate,delta,manual
+
+def as_bool(text):
+    if text in ("Y","1"):return 1
+    if text in ("N","0"):return 0
+    raise ValueError("Invalid kernel boolean")
+
+def read_runtime(root):
+    return validate(*(int((root/rel).read_text().strip()) for rel in (CAP,RATE,DELTA)),as_bool((root/MANUAL).read_text().strip()))
+
+def parse_config(text):
+    vals={}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):continue
+        m=re.fullmatch(r"([a-z_]+)=(\d+)",line)
+        if not m or m[1] in vals or m[1] not in FIELDS:raise ValueError("Invalid config")
+        vals[m[1]]=int(m[2])
+    if set(vals)!=set(FIELDS):raise ValueError("Incomplete policy config")
+    return validate(*(vals[k] for k in FIELDS))
+
+def save(root,values):
+    values=validate(*values)
+    p=root/CONFIG
+    if p.is_symlink() or (p.exists() and not trusted(p,root)):raise RuntimeError("Untrusted config")
+    p.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(prefix=".charging-v2-",dir=p.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            f.write("".join(f"{k}={v}\n" for k,v in zip(FIELDS,values)))
+            f.flush();os.fsync(f.fileno());os.fchmod(f.fileno(),0o644)
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def write(root,rel,value):
+    p=root/rel
+    p.write_text(f"{value}\n")
+    r=p.read_text().strip()
+    if (as_bool(r) if rel==MANUAL else int(r))!=value:
+        raise RuntimeError("Readback mismatch: "+rel)
+
+def conservative(old,want):
+    return min(old[0],want[0]),min(old[1],want[1]),max(old[2],want[2]),max(old[3],want[3])
+
+def apply_config(root):
+    if not ready(root):raise RuntimeError("B9 policy not hardware validated; refused.")
+    if not trusted(root/CONFIG,root):raise RuntimeError("Untrusted configuration.")
+    old=read_runtime(root);want=parse_config((root/CONFIG).read_text())
+    # Hold before changing limits; release last. Tighten before relaxing.
+    if want[3] and not old[3]:write(root,MANUAL,1)
+    changes=list(zip((CAP,RATE,DELTA),old[:3],want[:3]))
+    changes.sort(key=lambda x: x[2]>x[1] if x[0]!=DELTA else x[2]<x[1])
+    try:
+        for rel,before,value in changes:
+            if value!=before:write(root,rel,value)
+        if not want[3] and old[3]:write(root,MANUAL,0)
+        if read_runtime(root)!=want:raise RuntimeError("Concurrent policy change.")
+    except (OSError,ValueError,RuntimeError) as exc:
+        safe=conservative(old,want)
+        # Never loosen the live policy during recovery.
+        live=read_runtime(root)
+        if safe[3] and not live[3]:write(root,MANUAL,1)
+        for rel,before,value in zip((CAP,RATE,DELTA),live[:3],safe[:3]):
+            if (rel!=DELTA and before>value) or (rel==DELTA and before<value):write(root,rel,value)
+        raise RuntimeError("Conservative rollback attempted; inspect readback: "+str(exc)) from exc
+    return want
+
+def lock(path):
+    fd=os.open(path,os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR,0o600)
+    f=os.fdopen(fd,"w")
+    st=os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o022:
+        f.close();raise RuntimeError("Untrusted policy lock.")
+    fcntl.flock(f,fcntl.LOCK_EX)
+    return f
+
+def main():
+    parser=argparse.ArgumentParser()
+    sub=parser.add_subparsers(dest="mode",required=True)
+    sub.add_parser("apply")
+    setter=sub.add_parser("set")
+    for k in FIELDS:setter.add_argument(k,type=int)
+    a=parser.parse_args()
+    if os.geteuid()!=0:parser.error("Administrator authentication required.")
+    try:
+        if a.mode=="apply":
+            with lock("/run/erhai-charge-apply.lock"):print(apply_config(ROOT))
+        else:
+            if not ready(ROOT):raise RuntimeError("B9 policy not hardware validated; refused.")
+            want=validate(*(getattr(a,k) for k in FIELDS))
+            with lock("/run/erhai-charge-settings.lock"):
+                old=read_runtime(ROOT)
+                save(ROOT,want)
+                try:
+                    subprocess.run(["/usr/bin/systemctl","restart",SERVICE],check=True,timeout=60)
+                    if read_runtime(ROOT)!=want:raise RuntimeError("Service readback differs.")
+                except Exception:
+                    save(ROOT,conservative(old,want))
+                    raise RuntimeError("Apply failed; conservative choices persisted. Inspect live values.")
+                print("Saved and applied through the existing charging service.")
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:parser.exit(1,str(exc)+"\n")
+if __name__=="__main__":main()

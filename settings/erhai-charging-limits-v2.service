@@ -1,0 +1,9 @@
+[Unit]
+Description=Erhai unified charging preferences
+After=systemd-modules-load.service
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/erhai-battery-manager/charge_policy_v2.py apply
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
