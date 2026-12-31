@@ -276,7 +276,17 @@ class Window(Adw.ApplicationWindow):
         self.rate_row=Adw.ActionRow(title='Fixed PD max rate',subtitle='Effective at the next PD negotiation')
         for row,control in [(self.cap_row,self.cap),(self.rate_row,self.rate)]:
             control.set_valign(Gtk.Align.CENTER);row.add_suffix(control);pg.add(row)
+        self.delta=Gtk.SpinButton.new_with_range(1,5,1);self.delta.set_value(2)
+        self.manual_bypass=Gtk.Switch();self.delta.set_valign(Gtk.Align.CENTER);self.manual_bypass.set_valign(Gtk.Align.CENTER)
+        self.delta_row=Adw.ActionRow(title="Resume hysteresis (%)")
+        self.delta_row.set_tooltip_text("Resume charging this many percentage points below the configured limit.")
+        self.delta_row.add_suffix(self.delta);pg.add(self.delta_row)
+        self.bypass_row=Adw.ActionRow(title="Manual bypass")
+        self.bypass_row.set_tooltip_text("Requests pack charging inhibit, not high input power. Kernel retains temperature and low-battery protection.")
+        self.bypass_row.add_suffix(self.manual_bypass);pg.add(self.bypass_row)
+        self.delta_row.set_visible(False);self.bypass_row.set_visible(False)
         self.cap.connect('value-changed',self.charge_edited);self.rate.connect('notify::selected',self.charge_edited)
+        self.delta.connect("value-changed",self.charge_edited);self.manual_bypass.connect("notify::active",self.charge_edited)
         protection.append(pg);self.settings_group=pg
         buttons=Gtk.Box(spacing=8);buttons.set_halign(Gtk.Align.START)
         b=Gtk.Button(label='Apply');b.add_css_class('suggested-action');b.connect('clicked',self.apply_charge);buttons.append(b);self.preview_button=b
@@ -517,17 +527,18 @@ class Window(Adw.ApplicationWindow):
         if not self.charge_syncing:
             self.charge_dirty=True;self.config.set_text('')
     def reset_charge(self,*_):
-        if self.charge_busy or self.charge_info.get('kind') not in ('erhai','unified'):return
-        self.cap.set_value(UPSTREAM_DEFAULTS[0]);self.set_rate_value(UPSTREAM_DEFAULTS[1])
+        if self.charge_busy or self.charge_info.get('kind') not in ('erhai','unified','unified_v2'):return
+        self.cap.set_value(UPSTREAM_DEFAULTS[0]);self.set_rate_value(UPSTREAM_DEFAULTS[1]);self.delta.set_value(2);self.manual_bypass.set_active(False)
         self.charge_dirty=True;self.config.set_text('Defaults selected. Press Apply.')
     def apply_charge(self,*_):
         if self.charge_busy or not self.charge_info.get('available') or self.smoke:return
         self.charge_busy=True;self.preview_button.set_sensitive(False);self.reset_button.set_sensitive(False)
-        self.cap.set_sensitive(False);self.rate.set_sensitive(False)
+        self.cap.set_sensitive(False);self.rate.set_sensitive(False);self.delta.set_sensitive(False);self.manual_bypass.set_sensitive(False)
         self.config.set_text('Waiting for administrator approval…' if self.charge_info.get('auth') else 'Applying kernel settings…')
         cap=self.cap.get_value_as_int();rate=self.rate_values[self.rate.get_selected()];info=dict(self.charge_info)
+        delta=self.delta.get_value_as_int();manual=bool(self.manual_bypass.get_active())
         def worker():
-            try:result=apply_local(cap,rate,info);GLib.idle_add(self.charge_applied,result,True)
+            try:result=apply_local(cap,rate,info,delta=delta,manual=manual);GLib.idle_add(self.charge_applied,result,True)
             except Exception as e:GLib.idle_add(self.charge_applied,str(e),False)
         threading.Thread(target=worker,daemon=True).start()
     def charge_applied(self,message,success):
@@ -543,10 +554,12 @@ class Window(Adw.ApplicationWindow):
         self.rate.set_selected(self.rate_values.index(value))
     def update_charge_controls(self,s):
         info=s.get('charge_control',{});self.charge_info=info
-        kind=info.get('kind','none');vendor=kind in ('erhai','unified');supported=kind!='none'
+        kind=info.get('kind','none');vendor=kind in ('erhai','unified','unified_v2');supported=kind!='none'
         self.settings_group.set_visible(supported);self.charge_buttons.set_visible(supported)
         self.charge_notice.set_visible(supported or s.get('erhai',False));self.config.set_visible(supported)
         self.rate_row.set_visible(vendor);self.reset_button.set_visible(vendor)
+        v2=kind=="unified_v2";self.delta_row.set_visible(v2);self.bypass_row.set_visible(v2)
+        self.delta.set_sensitive(not self.charge_busy and bool(info.get("available")));self.manual_bypass.set_sensitive(not self.charge_busy and bool(info.get("available")))
         self.preview_button.set_sensitive(bool(info.get('available')) and not self.charge_busy)
         self.reset_button.set_sensitive(not self.charge_busy)
         self.cap.set_sensitive(not self.charge_busy);self.rate.set_sensitive(not self.charge_busy)
@@ -559,6 +572,8 @@ class Window(Adw.ApplicationWindow):
             try:
                 if info.get('cap') is not None:self.cap.set_value(max(50,min(90,info['cap'])))
                 if vendor and info.get('rate') is not None and 500<=info['rate']<=3000:self.set_rate_value(info['rate'])
+                if v2 and info.get("delta") is not None:self.delta.set_value(info["delta"])
+                if v2:self.manual_bypass.set_active(bool(info.get("manual")))
             finally:self.charge_syncing=False
     def refresh(self,force=False):
         if self.closed:return False
