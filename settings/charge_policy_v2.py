@@ -109,6 +109,31 @@ def apply_config(root):
         raise RuntimeError("Conservative rollback attempted; inspect readback: "+str(exc)) from exc
     return want
 
+def apply_boot(root):
+    """A single service across kernels. Never write a manual vote on fallback."""
+    if ready(root):
+        return apply_config(root)
+    version=(root/VERSION).read_text().strip() if (root/VERSION).is_file() else ""
+    if version=="3":
+        raise RuntimeError("V3 capability/watchdog not ready.")
+    if not all((root/f).is_file() for f in (CAP,RATE,STALL)):
+        return "No Erhai legacy charge controls; no writes."
+    if not trusted(root/CONFIG,root):
+        raise RuntimeError("Untrusted configuration.")
+    state=root/"etc/default/erhai-charge"
+    # Existing fallback service only manages cap/rate, not a parked legacy hold.
+    if not state.is_file() or re.findall(r"(?m)^ERHAI_BYPASS_CHARGE=(\d+)$",state.read_text())!=["0"] or "ERHAI_MAX_SOC_SAVED=" in state.read_text():
+        raise RuntimeError("Legacy holder may own policy; no writes.")
+    if int((root/STALL).read_text().strip())<=0:
+        raise RuntimeError("Legacy watchdog parked; no writes.")
+    cap,rate,_,_=parse_config((root/CONFIG).read_text())
+    before=(int((root/CAP).read_text().strip()),int((root/RATE).read_text().strip()))
+    changes=list(zip((CAP,RATE),before,(cap,rate)))
+    changes.sort(key=lambda x:x[2]>x[1])
+    for rel,old,value in changes:
+        if old!=value:write(root,rel,value)
+    return "Legacy cap/rate applied; no manual vote changed."
+
 def lock(path):
     fd=os.open(path,os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR,0o600)
     f=os.fdopen(fd,"w")
@@ -129,7 +154,7 @@ def main():
     if os.geteuid()!=0:parser.error("Administrator authentication required.")
     try:
         if a.mode=="apply":
-            with lock("/run/erhai-charge-apply.lock"):print(apply_config(ROOT))
+            with lock("/run/erhai-charge-apply.lock"):print(apply_boot(ROOT))
         else:
             if not ready(ROOT):raise RuntimeError("Unified kernel capability or policy gate not ready; refused.")
             unit=subprocess.run(["/usr/bin/systemctl","show","-p","FragmentPath","-p","DropInPaths",SERVICE],check=True,capture_output=True,text=True,timeout=20).stdout.splitlines()
