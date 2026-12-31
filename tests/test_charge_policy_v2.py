@@ -21,6 +21,17 @@ class V2(unittest.TestCase):
             self.assertFalse(p.ready(r));self.assertFalse(capability(r)["available"])
             (r/p.MARKER).write_text("test-b9");(r/p.STALL).write_text("0")
             self.assertFalse(p.ready(r))
+    def test_v3_capability_without_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            r=Path(d);self.fixture(r)
+            (r/p.VERSION).write_text("3");(r/p.MARKER).unlink()
+            self.assertTrue(p.ready(r))
+            self.assertEqual(capability(r)["kind"],"unified_v2")
+            self.assertTrue(capability(r)["available"])
+            (r/p.STALL).write_text("0")
+            self.assertFalse(p.ready(r));self.assertFalse(capability(r)["available"])
+            (r/p.STALL).write_text("15");(r/UNIT).write_text("old service")
+            self.assertFalse(capability(r)["available"])
     def test_apply_order_and_readback(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);self.fixture(r);p.save(r,(80,2000,3,1))

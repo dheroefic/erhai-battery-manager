@@ -122,10 +122,11 @@ def unified_v2_ready(root):
     marker=root/UNIFIED_MARKER
     helper=root/V2_HELPER.lstrip("/")
     unit=root/UNIT
-    return (integer(root/V2_VERSION)==2 and all((root/f).is_file() for f in (CAP,RATE,V2_DELTA,V2_MANUAL,V2_ACTIVE,THERMAL))
-            and read(marker) is not None and read(marker)==read(root/"proc/sys/kernel/osrelease")
+    version=integer(root/V2_VERSION)
+    return (version in (2,3) and all((root/f).is_file() for f in (CAP,RATE,V2_DELTA,V2_MANUAL,V2_ACTIVE,THERMAL))
+            and (version==3 or (read(marker) is not None and read(marker)==read(root/"proc/sys/kernel/osrelease")))
             and ("ExecStart="+V2_HELPER+" apply") in (read(unit) or "").splitlines()
-            and (all(trusted(p) for p in (marker,unit,helper)) if root==ROOT else helper.is_file())
+            and (all(trusted(p) for p in ((unit,helper) if version==3 else (marker,unit,helper))) if root==ROOT else helper.is_file())
             and (integer(root/"sys/module/erhai_pps/parameters/pps_stall_polls") or 0)>0)
 
 
@@ -135,12 +136,12 @@ def capability(root=ROOT):
     auth = installed and (shutil.which('pkexec') is not None or os.geteuid() == 0)
     if (root / CAP).is_file() and (root / RATE).is_file():
         out = dict(kind='erhai', cap=integer(root / CAP), rate=integer(root / RATE), available=False, persist=False, auth=False, reason='')
-        if integer(root/V2_VERSION)==2:
+        if integer(root/V2_VERSION) in (2,3):
             ready=unified_v2_ready(root)
             out.update(kind="unified_v2",persist=True,auth=True,available=bool(ready and auth),
                        delta=integer(root/V2_DELTA),manual=read(root/V2_MANUAL) in ("Y","1"),
                        manual_active=read(root/V2_ACTIVE) in ("Y","1"),
-                       reason="Validated unified service required." if not ready else "Administrator authentication required.")
+                       reason=("Unified settings service required." if integer(root/V2_VERSION)==3 else "Validated unified service required.") if not ready else "Administrator authentication required.")
             return out
         if (root / THERMAL).exists():
             out.update(kind='unified', persist=True, auth=True, available=bool(unified_ready(root) and auth), reason='Validated unified service required.' if not unified_ready(root) else 'Administrator authentication required.')
@@ -333,7 +334,7 @@ def main():
             # Unified helper acquires the same lock itself; never nest it.
             if a.mode == "unified_v2":
                 validate(a.cap,a.rate)
-                if not unified_v2_ready(ROOT):raise RuntimeError("Unified B9 integration is not validated.")
+                if not unified_v2_ready(ROOT):raise RuntimeError("Unified settings service or kernel capability not ready.")
                 values=systemctl("show","-p","FragmentPath","-p","DropInPaths",SERVICE).splitlines()
                 if "FragmentPath=/"+UNIT not in values or "DropInPaths=" not in values or systemctl("is-enabled",SERVICE).strip()!="enabled":
                     raise RuntimeError("Unexpected existing charging service.")

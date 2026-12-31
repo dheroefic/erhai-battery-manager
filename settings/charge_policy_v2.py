@@ -30,10 +30,11 @@ def trusted(p,root):
         q.is_dir() and not q.is_symlink() and q.stat().st_uid==0 and not q.stat().st_mode & 0o022 for q in p.parents)
 
 def ready(root):
-    return ((root/VERSION).is_file() and (root/VERSION).read_text().strip()=="2"
+    version=(root/VERSION).read_text().strip() if (root/VERSION).is_file() else ""
+    return (version in ("2","3")
             and all((root/f).is_file() for f in (CAP,RATE,DELTA,MANUAL,ACTIVE,THERMAL,STALL))
-            and trusted(root/MARKER,root)
-            and (root/MARKER).read_text().strip()==(root/"proc/sys/kernel/osrelease").read_text().strip()
+            and (version=="3" or (trusted(root/MARKER,root)
+            and (root/MARKER).read_text().strip()==(root/"proc/sys/kernel/osrelease").read_text().strip()))
             and int((root/STALL).read_text().strip())>0)
 
 def validate(cap,rate,delta,manual):
@@ -86,7 +87,7 @@ def conservative(old,want):
     return min(old[0],want[0]),min(old[1],want[1]),max(old[2],want[2]),max(old[3],want[3])
 
 def apply_config(root):
-    if not ready(root):raise RuntimeError("B9 policy not hardware validated; refused.")
+    if not ready(root):raise RuntimeError("Unified kernel capability or policy gate not ready; refused.")
     if not trusted(root/CONFIG,root):raise RuntimeError("Untrusted configuration.")
     old=read_runtime(root);want=parse_config((root/CONFIG).read_text())
     # Hold before changing limits; release last. Tighten before relaxing.
@@ -130,7 +131,7 @@ def main():
         if a.mode=="apply":
             with lock("/run/erhai-charge-apply.lock"):print(apply_config(ROOT))
         else:
-            if not ready(ROOT):raise RuntimeError("B9 policy not hardware validated; refused.")
+            if not ready(ROOT):raise RuntimeError("Unified kernel capability or policy gate not ready; refused.")
             unit=subprocess.run(["/usr/bin/systemctl","show","-p","FragmentPath","-p","DropInPaths",SERVICE],check=True,capture_output=True,text=True,timeout=20).stdout.splitlines()
             if "FragmentPath=/etc/systemd/system/erhai-charging-limits.service" not in unit or "DropInPaths=" not in unit:
                 raise RuntimeError("Unexpected charging service.")

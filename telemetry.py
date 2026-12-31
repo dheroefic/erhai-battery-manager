@@ -107,7 +107,7 @@ def policy_sample(root,battery):
     conf=bypass_config(root) if (glink/"max_soc").exists() else dict.fromkeys(("ERHAI_BYPASS_CHARGE","ERHAI_MAX_SOC_SAVED","ERHAI_PPS_STALL_SAVED"))
     requested=conf["ERHAI_BYPASS_CHARGE"]
     requested=bool(requested) if requested is not None else None
-    v2=number(glink/"charge_policy_version")==2
+    v2=number(glink/"charge_policy_version") in (2,3)
     if v2:requested=bool_value(glink/"manual_bypass")
     live=bounded_number(glink/"max_soc",0,100) if (glink/"max_soc").exists() else battery.get("charge_limit_pct")
     saved=None if v2 else conf["ERHAI_MAX_SOC_SAVED"]

@@ -4,7 +4,8 @@ set -euo pipefail
 base=/sys/module/erhai_otg_glink/parameters
 legacy=/usr/local/libexec/erhai-b9-migration/bypass-pre-v2.sh
 helper=/usr/lib/erhai-battery-manager/charge_policy_v2.py
-if [[ ! -r "$base/charge_policy_version" || $(cat "$base/charge_policy_version") != 2 ]]; then
+version=$(cat "$base/charge_policy_version" 2>/dev/null || true)
+if [[ $version != 2 && $version != 3 ]]; then
     exec "$legacy" "$@"
 fi
 case ${1:-status} in
