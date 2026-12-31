@@ -28,6 +28,9 @@ def settings(root=Path('/')):
     unit=read(root/'etc/systemd/system/erhai-charging-limits.service') or ''
     saved=re.search(r'^ERHAI_MAX_SOC_SAVED=(\d+)$',state,re.M)
     bypass=re.search(r'^ERHAI_BYPASS_CHARGE=1$',state,re.M) is not None
+    if num(glink/'charge_policy_version')==2:
+        value=read(glink/'manual_bypass');bypass=value in ('Y','1') if value in ('Y','N','0','1') else None
+        saved=None
     def bootsetting(name):
         match=re.search(r'echo\s+(\d+)\s+>\s+/sys/module/[^;\s]+/parameters/'+re.escape(name)+r'(?:[;\s\x27]|$)',unit)
         return int(match.group(1)) if match else None
@@ -37,6 +40,11 @@ def settings(root=Path('/')):
         cfg=read(root/'etc/erhai/charging-limits.conf') or ''
         cm=re.search(r'^ERHAI_MAX_SOC=(\d+)$',cfg,re.M)
         rm=re.search(r'^ERHAI_PD9V_ICL_MA=(\d+)$',cfg,re.M)
+        if cm and 50<=int(cm[1])<=90:boot_cap=int(cm[1])
+        if rm and 500<=int(rm[1])<=3000 and int(rm[1])%100==0:boot_rate=int(rm[1])
+    if num(glink/'charge_policy_version')==2 and 'charge_policy_v2.py apply' in unit:
+        cfg=read(root/'etc/erhai/charging-limits-v2.conf') or ''
+        cm=re.search(r'^max_soc=(\d+)$',cfg,re.M);rm=re.search(r'^fixed_pd_ma=(\d+)$',cfg,re.M)
         if cm and 50<=int(cm[1])<=90:boot_cap=int(cm[1])
         if rm and 500<=int(rm[1])<=3000 and int(rm[1])%100==0:boot_rate=int(rm[1])
     wanted=int(saved.group(1)) if bypass and saved and cap==100 else boot_cap

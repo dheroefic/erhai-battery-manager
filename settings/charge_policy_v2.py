@@ -123,6 +123,7 @@ def main():
     sub.add_parser("apply")
     setter=sub.add_parser("set")
     for k in FIELDS:setter.add_argument(k,type=int)
+    b=sub.add_parser("bypass");b.add_argument("action",choices=("on","off","toggle"))
     a=parser.parse_args()
     if os.geteuid()!=0:parser.error("Administrator authentication required.")
     try:
@@ -135,9 +136,15 @@ def main():
                 raise RuntimeError("Unexpected charging service.")
             if not trusted(ROOT/"etc/systemd/system/erhai-charging-limits.service",ROOT) or "ExecStart=/usr/lib/erhai-battery-manager/charge_policy_v2.py apply" not in (ROOT/"etc/systemd/system/erhai-charging-limits.service").read_text().splitlines():
                 raise RuntimeError("Unexpected service implementation.")
-            want=validate(*(getattr(a,k) for k in FIELDS))
             with lock("/run/erhai-charge-settings.lock"):
                 old=read_runtime(ROOT)
+                if a.mode=="set":
+                    want=validate(*(getattr(a,k) for k in FIELDS))
+                else:
+                    if not trusted(ROOT/CONFIG,ROOT):raise RuntimeError("Untrusted configuration.")
+                    configured=parse_config((ROOT/CONFIG).read_text())
+                    value=1 if a.action=="on" else 0 if a.action=="off" else 1-configured[3]
+                    want=validate(*configured[:3],value)
                 save(ROOT,want)
                 try:
                     subprocess.run(["/usr/bin/systemctl","restart",SERVICE],check=True,timeout=60)

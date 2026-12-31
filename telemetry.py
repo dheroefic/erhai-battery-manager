@@ -107,8 +107,10 @@ def policy_sample(root,battery):
     conf=bypass_config(root) if (glink/"max_soc").exists() else dict.fromkeys(("ERHAI_BYPASS_CHARGE","ERHAI_MAX_SOC_SAVED","ERHAI_PPS_STALL_SAVED"))
     requested=conf["ERHAI_BYPASS_CHARGE"]
     requested=bool(requested) if requested is not None else None
+    v2=number(glink/"charge_policy_version")==2
+    if v2:requested=bool_value(glink/"manual_bypass")
     live=bounded_number(glink/"max_soc",0,100) if (glink/"max_soc").exists() else battery.get("charge_limit_pct")
-    saved=conf["ERHAI_MAX_SOC_SAVED"]
+    saved=None if v2 else conf["ERHAI_MAX_SOC_SAVED"]
     configured=saved if requested is True and saved is not None and live==100 else live
     if requested is True and live==100 and saved is None: configured=None
     params={key:bounded_number(pps/key,0,1000000) for key in (
@@ -158,7 +160,7 @@ def policy_sample(root,battery):
               else "low_net_charging" if watts<2 else "net_charging")
     limit=(battery["pct"]>=configured if battery.get("pct") is not None and configured is not None
            and 0<configured<100 else None)
-    return {"bypass_requested":requested,"max_soc_live_pct":live,"max_soc_saved_pct":saved,
+    return {"bypass_requested":requested,"manual_bypass_active":bool_value(glink/"manual_bypass_active") if v2 else None,"charge_resume_delta":bounded_number(glink/"charge_resume_delta",1,5) if v2 else None,"max_soc_live_pct":live,"max_soc_saved_pct":saved,
             "max_soc_configured_pct":configured,"pps_params":params,
             "thermal_inhibit":bool_value(glink/"thermal_inhibit"),"thermal_profile":profile,
             "cpu_policies":cpu,"cooling_devices":cooling,"ucsi_ports":ports,
@@ -170,7 +172,7 @@ def policy_changes(old,new):
     if not old or old.get("boot")!=new.get("boot") or not old.get("boot"): return []
     a,b=old.get("policy"),new.get("policy")
     if not a or not b: return []
-    keys=("bypass_requested","max_soc_live_pct","max_soc_saved_pct","max_soc_configured_pct",
+    keys=("bypass_requested","manual_bypass_active","charge_resume_delta","max_soc_live_pct","max_soc_saved_pct","max_soc_configured_pct",
           "pps_params","thermal_inhibit","thermal_profile","cpu_policies","cooling_devices",
           "battery_health","cycle_count","net_flow_state","configured_limit_reached")
     changes=[k for k in keys if a.get(k)!=b.get(k)]
