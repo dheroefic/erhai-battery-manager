@@ -90,10 +90,10 @@ def apply_config(root):
     if not trusted(root/CONFIG,root):raise RuntimeError("Untrusted configuration.")
     old=read_runtime(root);want=parse_config((root/CONFIG).read_text())
     # Hold before changing limits; release last. Tighten before relaxing.
-    if want[3] and not old[3]:write(root,MANUAL,1)
     changes=list(zip((CAP,RATE,DELTA),old[:3],want[:3]))
     changes.sort(key=lambda x: x[2]>x[1] if x[0]!=DELTA else x[2]<x[1])
     try:
+        if want[3] and not old[3]:write(root,MANUAL,1)
         for rel,before,value in changes:
             if value!=before:write(root,rel,value)
         if not want[3] and old[3]:write(root,MANUAL,0)
@@ -130,6 +130,11 @@ def main():
             with lock("/run/erhai-charge-apply.lock"):print(apply_config(ROOT))
         else:
             if not ready(ROOT):raise RuntimeError("B9 policy not hardware validated; refused.")
+            unit=subprocess.run(["/usr/bin/systemctl","show","-p","FragmentPath","-p","DropInPaths",SERVICE],check=True,capture_output=True,text=True,timeout=20).stdout.splitlines()
+            if "FragmentPath=/etc/systemd/system/erhai-charging-limits.service" not in unit or "DropInPaths=" not in unit:
+                raise RuntimeError("Unexpected charging service.")
+            if not trusted(ROOT/"etc/systemd/system/erhai-charging-limits.service",ROOT) or "ExecStart=/usr/lib/erhai-battery-manager/charge_policy_v2.py apply" not in (ROOT/"etc/systemd/system/erhai-charging-limits.service").read_text().splitlines():
+                raise RuntimeError("Unexpected service implementation.")
             want=validate(*(getattr(a,k) for k in FIELDS))
             with lock("/run/erhai-charge-settings.lock"):
                 old=read_runtime(ROOT)
