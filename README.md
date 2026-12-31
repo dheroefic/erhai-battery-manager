@@ -2,6 +2,18 @@
 
 A lightweight native GNOME/Libadwaita battery monitor. It works with standard Linux power-supply sysfs and the Erhai QBG driver used on the OnePlus Pad 2 Pro / Pad 3. Unsupported device-specific features are hidden automatically.
 
+## Screenshots
+
+All screenshots use simulated data. The interface follows the system light or dark theme.
+
+| Battery | Activity |
+| --- | --- |
+| [![Battery overview with runtime, temperature and power history](docs/screenshots/battery-dark.png)](docs/screenshots/battery-dark.png) | [![Energy flow, suspend and sleep history](docs/screenshots/activity-dark.png)](docs/screenshots/activity-dark.png) |
+| **Apps** | **Protection** |
+| [![Daily CPU-time rankings by application](docs/screenshots/apps-dark.png)](docs/screenshots/apps-dark.png) | [![Charge settings and temperature alarms](docs/screenshots/protection-dark.png)](docs/screenshots/protection-dark.png) |
+
+[View the light theme](docs/screenshots/battery-light.png).
+
 ## Features
 
 - Battery percentage, estimated remaining runtime (UPower, with a recent-discharge fallback), net battery power and temperature, when the driver exposes them.
@@ -53,3 +65,7 @@ The packaged charge settings helper reuses a recognized existing Erhai charging-
 ## Privacy
 
 History is local at `~/.local/state/erhai-telemetry/telemetry.sqlite3`; old JSONL migration files are retained as backups. Nothing is uploaded by the app. Export or share history only intentionally.
+
+## License
+
+[MIT License](LICENSE).
