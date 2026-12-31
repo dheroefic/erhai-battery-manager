@@ -55,10 +55,7 @@ Telemetry remains in ~/.local/state/erhai-telemetry, including the existing SQLi
 DB. A previous user-local installation must be switched to the packaged units
 using switch-to-deb.sh from the project source; systemd unit names are identical.
 DOC
-cat > "$stage/usr/share/doc/$pkg/copyright" <<'COPYRIGHT'
-Erhai Battery Manager.
-Source is publicly viewable; no redistribution license is asserted.
-COPYRIGHT
+install -m 0644 LICENSE "$stage/usr/share/doc/$pkg/copyright"
 size="$(du -sk "$stage/usr" | cut -f1)"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: $pkg
