@@ -23,11 +23,23 @@ MARKER="etc/erhai/charge-policy-validated"
 SERVICE="erhai-charging-limits.service"
 FIELDS=("max_soc","fixed_pd_ma","resume_delta","manual_bypass")
 
+def trusted_parent_mode(st):
+    # Root:root group-writable directories are root-controlled. Do not
+    # accept symlinks, non-root owners, other writable, or non-root group write.
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid==0
+            and not st.st_mode & 0o002
+            and (not st.st_mode & 0o020 or st.st_gid==0))
+
 def trusted(p,root):
     if p.is_symlink() or not p.is_file():return False
     if root!=ROOT:return True
-    return p.stat().st_uid==0 and not p.stat().st_mode & 0o022 and all(
-        q.is_dir() and not q.is_symlink() and q.stat().st_uid==0 and not q.stat().st_mode & 0o022 for q in p.parents)
+    try:
+        st=p.lstat()
+        return (stat.S_ISREG(st.st_mode) and st.st_uid==0
+                and not st.st_mode & 0o022
+                and all(trusted_parent_mode(q.lstat()) for q in p.parents))
+    except OSError:
+        return False
 
 def ready(root):
     version=(root/VERSION).read_text().strip() if (root/VERSION).is_file() else ""

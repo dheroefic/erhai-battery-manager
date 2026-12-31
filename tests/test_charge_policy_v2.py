@@ -1,4 +1,5 @@
-import tempfile, unittest
+import tempfile, unittest, stat
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 from settings import charge_policy_v2 as p
@@ -12,6 +13,15 @@ class V2(unittest.TestCase):
                       ("proc/sys/kernel/osrelease","test-b9"),(p.MARKER,"test-b9"),(V2_HELPER.lstrip("/"),"helper"),(HELPER.lstrip("/"),"helper"),
                       (UNIT,"ExecStart="+V2_HELPER+" apply\n")]:
             self.put(root,rel,v)
+    def test_root_owned_parent_permissions(self):
+        def mode(bits,uid=0,gid=0,kind=stat.S_IFDIR):
+            return SimpleNamespace(st_mode=kind|bits,st_uid=uid,st_gid=gid)
+        self.assertTrue(p.trusted_parent_mode(mode(0o755)))
+        self.assertTrue(p.trusted_parent_mode(mode(0o775)))
+        self.assertFalse(p.trusted_parent_mode(mode(0o775,gid=1000)))
+        self.assertFalse(p.trusted_parent_mode(mode(0o777)))
+        self.assertFalse(p.trusted_parent_mode(mode(0o755,uid=1000)))
+        self.assertFalse(p.trusted_parent_mode(mode(0o755,kind=stat.S_IFLNK)))
     def test_marker_and_version(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);self.fixture(r)
