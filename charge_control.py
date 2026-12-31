@@ -20,6 +20,12 @@ UNIT = 'etc/systemd/system/erhai-charging-limits.service'
 SERVICE = 'erhai-charging-limits.service'
 THERMAL = 'sys/module/erhai_otg_glink/parameters/thermal_inhibit'
 UNIFIED_MARKER = 'etc/erhai/charge-policy-validated'
+V2_HELPER = "/usr/lib/erhai-battery-manager/charge_policy_v2.py"
+V2_BASE = "sys/module/erhai_otg_glink/parameters/"
+V2_VERSION = V2_BASE+"charge_policy_version"
+V2_DELTA = V2_BASE+"charge_resume_delta"
+V2_MANUAL = V2_BASE+"manual_bypass"
+V2_ACTIVE = V2_BASE+"manual_bypass_active"
 UNIFIED_HELPER = '/usr/local/lib/erhai-battery-manager/charge_limits.py'
 HELPER = '/usr/lib/erhai-battery-manager/charge_control.py'
 # TheMojoMan/oneplus-erhai-linux, erhai/7.3.4 and 7.3.6 source defaults.
@@ -112,12 +118,30 @@ def unified_ready(root):
             and (all(trusted(p) for p in (marker, unit, helper)) if root == ROOT else helper.is_file()))
 
 
+def unified_v2_ready(root):
+    marker=root/UNIFIED_MARKER
+    helper=root/V2_HELPER.lstrip("/")
+    unit=root/UNIT
+    return (integer(root/V2_VERSION)==2 and all((root/f).is_file() for f in (CAP,RATE,V2_DELTA,V2_MANUAL,V2_ACTIVE,THERMAL))
+            and read(marker) is not None and read(marker)==read(root/"proc/sys/kernel/osrelease")
+            and ("ExecStart="+V2_HELPER+" apply") in (read(unit) or "").splitlines()
+            and (all(trusted(p) for p in (marker,unit,helper)) if root==ROOT else helper.is_file())
+            and (integer(root/"sys/module/erhai_pps/parameters/pps_stall_polls") or 0)>0)
+
+
 def capability(root=ROOT):
     """No privileged reads or writes. Probe actual files, never infer from model name."""
     installed = trusted(root / HELPER.lstrip('/')) if root == ROOT else (root / HELPER.lstrip('/')).is_file()
     auth = installed and (shutil.which('pkexec') is not None or os.geteuid() == 0)
     if (root / CAP).is_file() and (root / RATE).is_file():
         out = dict(kind='erhai', cap=integer(root / CAP), rate=integer(root / RATE), available=False, persist=False, auth=False, reason='')
+        if integer(root/V2_VERSION)==2:
+            ready=unified_v2_ready(root)
+            out.update(kind="unified_v2",persist=True,auth=True,available=bool(ready and auth),
+                       delta=integer(root/V2_DELTA),manual=read(root/V2_MANUAL) in ("Y","1"),
+                       manual_active=read(root/V2_ACTIVE) in ("Y","1"),
+                       reason="Validated unified service required." if not ready else "Administrator authentication required.")
+            return out
         if (root / THERMAL).exists():
             out.update(kind='unified', persist=True, auth=True, available=bool(unified_ready(root) and auth), reason='Validated unified service required.' if not unified_ready(root) else 'Administrator authentication required.')
             return out
@@ -271,7 +295,7 @@ def runtime_apply(root, cap, rate):
     return 'Kernel settings applied for this boot. No existing boot service; changes are not persistent.'
 
 
-def apply_local(cap, rate, info, root=ROOT):
+def apply_local(cap, rate, info, root=ROOT, delta=None, manual=None):
     """Explicit user Apply only, never from a timer or startup."""
     fresh = capability(root)
     if fresh['kind'] != info['kind'] or not fresh['available']:
@@ -281,6 +305,10 @@ def apply_local(cap, rate, info, root=ROOT):
     if not fresh['auth']:
         return generic_apply(root, fresh['battery'], cap) if fresh['kind']=='generic' else runtime_apply(root, cap, rate)
     args = ['generic', fresh['battery'], str(cap)] if fresh['kind']=='generic' else [fresh['kind'], str(cap), str(rate)]
+    if fresh["kind"]=="unified_v2":
+        if type(delta) is not int or not 1<=delta<=5 or type(manual) is not bool:
+            raise ValueError("Invalid unified policy preferences.")
+        args.extend((str(delta),str(int(manual))))
     command = ([HELPER] if os.geteuid()==0 else ['/usr/bin/pkexec', HELPER]) + args
     result = subprocess.run(command, capture_output=True, text=True, timeout=180)
     if result.returncode: raise RuntimeError(result.stderr.strip() or 'Authentication cancelled or settings rejected.')
@@ -291,6 +319,8 @@ def main():
     p = argparse.ArgumentParser(); sub = p.add_subparsers(dest='mode', required=True)
     for mode in ('erhai','unified'):
         s = sub.add_parser(mode); s.add_argument('cap',type=int); s.add_argument('rate',type=int)
+    v2=sub.add_parser("unified_v2")
+    for name in ("cap","rate","delta","manual"):v2.add_argument(name,type=int)
     s = sub.add_parser('generic'); s.add_argument('battery'); s.add_argument('cap',type=int)
     a = p.parse_args()
     if os.geteuid() != 0: p.error('Administrator authentication required.')
@@ -301,6 +331,14 @@ def main():
             if not stat.S_ISREG(lockstat.st_mode) or lockstat.st_uid!=0 or lockstat.st_mode & 0o022:
                 raise RuntimeError('Untrusted charging settings lock.')
             # Unified helper acquires the same lock itself; never nest it.
+            if a.mode == "unified_v2":
+                validate(a.cap,a.rate)
+                if not unified_v2_ready(ROOT):raise RuntimeError("Unified B9 integration is not validated.")
+                values=systemctl("show","-p","FragmentPath","-p","DropInPaths",SERVICE).splitlines()
+                if "FragmentPath=/"+UNIT not in values or "DropInPaths=" not in values or systemctl("is-enabled",SERVICE).strip()!="enabled":
+                    raise RuntimeError("Unexpected existing charging service.")
+                print(subprocess.run([V2_HELPER,"set",str(a.cap),str(a.rate),str(a.delta),str(a.manual)],check=True,capture_output=True,text=True,timeout=90).stdout.strip())
+                return
             if a.mode == 'unified':
                 validate(a.cap,a.rate)
                 if not unified_ready(ROOT): raise RuntimeError('Unified integration is not validated.')
