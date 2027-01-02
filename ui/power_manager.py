@@ -1,5 +1,18 @@
 #!/usr/bin/python3
 import argparse, datetime, sys, threading, io, time, json, os, re
+# GTK uses small, short-lived allocations; reserve THP for workloads that need it.
+# This is a per-process opt-in optimization, never a system/kernel setting.
+# Failure on unsupported kernels leaves the native renderer and protections intact.
+if __name__ == '__main__' and sys.platform == 'linux' and os.environ.get('ERHAI_UI_THP') != 'default':
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        # Linux PR_SET_THP_DISABLE: disable transparent huge pages only for this process.
+        prctl(41, 1, 0, 0, 0)
+    except (AttributeError, OSError, ImportError):
+        pass
 # Let GTK select its native renderer rather than forcing software rendering.
 # GSK_RENDERER remains available as an explicit opt-in troubleshooting override.
 import cairo
